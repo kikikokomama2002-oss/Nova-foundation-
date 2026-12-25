@@ -189,7 +189,7 @@ fun ToolsScreenContent(
                         text = "• Tier 1 (Built-in): Diagnostics, app discovery (flags=0), safe Intents (alarms, timers, calendar, maps, dialer, email/SMS/WhatsApp compose, camera, share, notes), Settings, media.\n" +
                             "• Tier 2 (Permission-gated): Scoped SAF Working Folder & local notifications.\n" +
                             "• Tier 3 (Optional Shizuku Enhanced Mode): Official Shizuku binder integration (ADB/Root) for live binder/SELinux metadata, package inspection, and read-only system settings diagnostics.\n" +
-                            "• Tier 4 (Policy-restricted / Blocked): AccessibilityService, NotificationListener, and arbitrary shell/code execution remain disabled or blocked.",
+                            "• Tier 4 (User-enabled / Restricted): Optional NovaAccessibilityService (personal sideloaded UI automation; must be enabled in Android Settings → Accessibility). NotificationListener and arbitrary shell/code execution remain omitted.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

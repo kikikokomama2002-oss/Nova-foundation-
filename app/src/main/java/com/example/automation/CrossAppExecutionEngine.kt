@@ -48,12 +48,113 @@ class CrossAppExecutionEngine(
         )
     }
 
+    suspend fun runSettingsBatterySelfTest(
+        isCancelled: () -> Boolean = { false }
+    ): AccessibilitySelfTestReport = uiAutomationBridge.runSettingsBatterySelfTest(isCancelled = isCancelled)
+
     suspend fun execute(
         request: CrossAppRequest,
         isCancelled: () -> Boolean = { false }
     ): CrossAppExecutionResult {
         val attempts = mutableListOf<StrategyAttemptRecord>()
         val activeDriver = uiAutomationBridge.currentDriver()
+
+        // Strict Accessibility-only mode: NEVER substitute Intents, native APIs, Shizuku, or Share Sheets.
+        if (request.accessibilityOnly) {
+            if (activeDriver == null || !activeDriver.isConnected) {
+                val reason = uiAutomationBridge.statusSummary
+                attempts.add(
+                    StrategyAttemptRecord(
+                        strategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                        attempted = false,
+                        succeeded = false,
+                        reason = reason
+                    )
+                )
+                return CrossAppExecutionResult(
+                    success = false,
+                    stage = WorkflowStage.BLOCKED,
+                    selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                    executionMethod = ExecutionMethod.UNAVAILABLE,
+                    executionMethodDetail = "Accessibility-Only Mode (Service Not Active)",
+                    targetAppName = request.targetAppQuery,
+                    targetPackage = request.targetPackage,
+                    targetComponent = null,
+                    chooserBypassed = false,
+                    manualInterventionRequired = true,
+                    manualInterventionReason = ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED,
+                    remainingUserAction = uiAutomationBridge.getServiceStatus().detailMessage,
+                    verified = false,
+                    summary = "Accessibility-only execution blocked: $reason",
+                    errorDetail = uiAutomationBridge.getServiceStatus().detailMessage,
+                    strategyAttempts = attempts
+                )
+            }
+            if (request.automationSteps.isEmpty()) {
+                val msg = "Accessibility-only mode requires explicit automation steps."
+                attempts.add(
+                    StrategyAttemptRecord(
+                        strategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                        attempted = false,
+                        succeeded = false,
+                        reason = msg
+                    )
+                )
+                return CrossAppExecutionResult(
+                    success = false,
+                    stage = WorkflowStage.BLOCKED,
+                    selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                    executionMethod = ExecutionMethod.UNAVAILABLE,
+                    executionMethodDetail = "Accessibility-Only Mode (No Steps Provided)",
+                    targetAppName = request.targetAppQuery,
+                    targetPackage = request.targetPackage,
+                    targetComponent = null,
+                    chooserBypassed = false,
+                    manualInterventionRequired = false,
+                    manualInterventionReason = ManualInterventionReason.UI_AUTOMATION_STOPPED,
+                    remainingUserAction = null,
+                    verified = false,
+                    summary = msg,
+                    errorDetail = msg,
+                    strategyAttempts = attempts
+                )
+            }
+            val machine = UiAutomationStateMachine(activeDriver, delayFn = delayFn, clockFn = clockFn)
+            val uiReport = machine.executeWorkflow(request.automationSteps, isCancelled = isCancelled)
+            val verified = uiReport.completed && uiReport.reachedStage.isFullyVerifiedCompletion
+            attempts.add(
+                StrategyAttemptRecord(
+                    strategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                    attempted = true,
+                    succeeded = uiReport.completed,
+                    reason = "${uiReport.finalState.label}: ${uiReport.reachedStage.label}"
+                )
+            )
+            return CrossAppExecutionResult(
+                success = uiReport.completed,
+                stage = uiReport.reachedStage,
+                selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                executionMethod = ExecutionMethod.ACCESSIBILITY_SERVICE,
+                executionMethodDetail = "Accessibility-Only (${activeDriver.driverLabel})",
+                targetAppName = request.targetAppQuery,
+                targetPackage = uiReport.lastSnapshot?.packageName ?: request.targetPackage,
+                targetComponent = uiReport.lastSnapshot?.activityName,
+                chooserBypassed = true,
+                manualInterventionRequired = !verified || uiReport.manualInterventionRequired,
+                manualInterventionReason = uiReport.manualInterventionReason,
+                remainingUserAction = if (verified) null else uiReport.failureReason,
+                verified = verified,
+                summary = if (uiReport.completed) {
+                    "Accessibility-only workflow completed at stage ${uiReport.reachedStage.label}."
+                } else {
+                    "Accessibility-only workflow stopped (${uiReport.finalState.label}): ${uiReport.failureReason}"
+                },
+                contentPreview = request.body?.take(240),
+                errorDetail = uiReport.failureReason,
+                strategyAttempts = attempts,
+                uiTransitions = uiReport.transitions
+            )
+        }
 
         // 1 & 2. Evaluate registered modular adapters (sorted by priority; NATIVE_API adapters have priority <= 5)
         val candidates = integrationRegistry.findCandidates(request, context)
@@ -160,7 +261,7 @@ class CrossAppExecutionEngine(
                 success = uiReport.completed,
                 stage = uiReport.reachedStage,
                 selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
-                executionMethod = ExecutionMethod.INTENT_HANDOFF,
+                executionMethod = ExecutionMethod.ACCESSIBILITY_SERVICE,
                 executionMethodDetail = "AccessibilityService (${activeDriver.driverLabel})",
                 targetAppName = request.targetAppQuery,
                 targetPackage = uiReport.lastSnapshot?.packageName ?: request.targetPackage,

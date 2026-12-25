@@ -111,6 +111,57 @@ class CommandPlanner(
             return proposals
         }
 
+        // Real Accessibility UI automation commands (never substitute Intent/Shizuku for Accessibility tests)
+        if (Regex("""\b(?:run|execute|start)?\s*(?:accessibility|ui\s+automation)\s*(?:self[\s-]?)?test\b|\bsettings\s+battery\s+test\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            proposals.add(ToolCallProposal(nextId(), com.example.tools.UiAutomationTool.TOOL_ID, mapOf("action" to "test_settings_battery")))
+            return proposals
+        }
+        if (Regex("""\b(?:inspect|read|scan|describe)\s+(?:the\s+)?(?:active\s+|current\s+)?screen\b|\bwhat(?:'s|\s+is)\s+on\s+(?:the\s+|my\s+)?screen\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+            proposals.add(ToolCallProposal(nextId(), com.example.tools.UiAutomationTool.TOOL_ID, mapOf("action" to "inspect")))
+            return proposals
+        }
+        if (lower == "scroll down" || lower == "scroll forward") {
+            proposals.add(ToolCallProposal(nextId(), com.example.tools.UiAutomationTool.TOOL_ID, mapOf("action" to "scroll_forward")))
+            return proposals
+        }
+        if (lower == "scroll up" || lower == "scroll backward") {
+            proposals.add(ToolCallProposal(nextId(), com.example.tools.UiAutomationTool.TOOL_ID, mapOf("action" to "scroll_backward")))
+            return proposals
+        }
+        if (lower == "go back" || lower == "press back" || lower == "navigate back") {
+            proposals.add(ToolCallProposal(nextId(), com.example.tools.UiAutomationTool.TOOL_ID, mapOf("action" to "back")))
+            return proposals
+        }
+        val uiClickMatch = Regex("""^(?:click|tap)\s+(?:on\s+)?(?:the\s+)?["']?([^"']+?)["']?\s*$""", RegexOption.IGNORE_CASE).find(command.trim())
+        if (uiClickMatch != null) {
+            val target = uiClickMatch.groupValues[1].trim()
+            if (target.isNotEmpty() && !lower.contains("http")) {
+                proposals.add(
+                    ToolCallProposal(
+                        nextId(),
+                        com.example.tools.UiAutomationTool.TOOL_ID,
+                        mapOf("action" to "click", "contains_text" to target, "allow_coordinate_fallback" to "true")
+                    )
+                )
+                return proposals
+            }
+        }
+        val uiTypeMatch = Regex("""^(?:type|enter|input)\s+["']?(.+?)["']?\s+(?:into|in)\s+(?:the\s+)?["']?(.+?)["']?\s*$""", RegexOption.IGNORE_CASE).find(command.trim())
+        if (uiTypeMatch != null) {
+            val text = uiTypeMatch.groupValues[1].trim()
+            val field = uiTypeMatch.groupValues[2].trim()
+            if (text.isNotEmpty() && field.isNotEmpty()) {
+                proposals.add(
+                    ToolCallProposal(
+                        nextId(),
+                        com.example.tools.UiAutomationTool.TOOL_ID,
+                        mapOf("action" to "set_text", "text" to text, "hint_text" to field, "allow_coordinate_fallback" to "true")
+                    )
+                )
+                return proposals
+            }
+        }
+
         // Shizuku status, capabilities, and read-only system settings diagnostics
         val wantsSettingsInspect = Regex(
             """\b(inspect|read|show|check|get|list)\b.*\b(system\s+settings?|global\s+settings?|secure\s+settings?|shizuku\s+diagnostics?)\b""",

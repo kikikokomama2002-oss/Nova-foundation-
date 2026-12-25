@@ -534,6 +534,7 @@ class NovaV62CrossAppAutomationTest {
             root = AccessibleNode(
                 "r2", pkg,
                 children = listOf(
+                    AccessibleNode("input_body", pkg, className = "EditText", viewIdResourceName = "$pkg:id/note_body", text = "Battery 82%", isEditable = true),
                     AccessibleNode("btn_save", pkg, text = "Save", isClickable = true)
                 )
             )

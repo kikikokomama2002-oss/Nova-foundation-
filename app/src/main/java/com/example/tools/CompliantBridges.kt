@@ -229,22 +229,127 @@ class OptionalShizukuBridge(
 class UiAutomationTool(
     private val bridge: UiAutomationBridge
 ) : ToolHandler {
-    override val definition = ToolDefinition(
-        id = TOOL_ID,
-        name = "UI Automation (Accessibility)",
-        category = ToolCategory.ACCESSIBILITY,
-        description = "Status & compliant boundary for UI automation. System AccessibilityService is omitted in Creator Program builds.",
-        status = ToolImplementationStatus.RESTRICTED_BY_POLICY,
-        requiredPermissionIds = listOf("accessibility"),
-        requiresUserConfirmation = true,
-        riskLevel = ToolRiskLevel.CRITICAL,
-        limitationNote = "BIND_ACCESSIBILITY_SERVICE is prohibited on the Google Play Creator Program. Opt in explicitly if you want a sideloaded AccessibilityService build."
-    )
+    override val definition: ToolDefinition
+        get() {
+            val declared = bridge.isServiceDeclared
+            val connected = declared && bridge.isServiceConnected
+            val status = when {
+                connected -> ToolImplementationStatus.OPERATIONAL
+                declared -> ToolImplementationStatus.REQUIRES_SETUP
+                else -> ToolImplementationStatus.RESTRICTED_BY_POLICY
+            }
+            val desc = when {
+                connected -> "Executes real Android UI automation via NovaAccessibilityService: inspect screen, click, set text, focus, IME enter, scroll, navigation, controlled bounds-tap, and Settings→Battery self-test."
+                declared -> "NovaAccessibilityService is registered in this APK but not enabled/connected yet. Enable \"NOVA UI Automation\" in Android Settings → Accessibility to execute UI actions."
+                else -> "Status & compliant boundary for UI automation. System AccessibilityService is omitted in this APK."
+            }
+            return ToolDefinition(
+                id = TOOL_ID,
+                name = "UI Automation (Accessibility)",
+                category = ToolCategory.ACCESSIBILITY,
+                description = desc,
+                status = status,
+                requiredPermissionIds = listOf("accessibility"),
+                requiresUserConfirmation = false,
+                riskLevel = if (declared) ToolRiskLevel.MODERATE else ToolRiskLevel.CRITICAL,
+                timeoutMs = 35_000L,
+                parameters = listOf(
+                    ToolParameter(
+                        name = "action",
+                        type = ToolParameterType.STRING,
+                        description = "Accessibility UI action to execute.",
+                        required = false,
+                        defaultValue = "inspect",
+                        enumValues = listOf(
+                            "status",
+                            "inspect",
+                            "click",
+                            "set_text",
+                            "focus",
+                            "ime_enter",
+                            "scroll_forward",
+                            "scroll_backward",
+                            "back",
+                            "home",
+                            "recents",
+                            "tap_coordinates",
+                            "test_settings_battery"
+                        )
+                    ),
+                    ToolParameter(
+                        name = "exact_text",
+                        type = ToolParameterType.STRING,
+                        description = "Exact visible text or content description to match.",
+                        required = false
+                    ),
+                    ToolParameter(
+                        name = "contains_text",
+                        type = ToolParameterType.STRING,
+                        description = "Substring of visible text, content description, or hint to match.",
+                        required = false
+                    ),
+                    ToolParameter(
+                        name = "content_description",
+                        type = ToolParameterType.STRING,
+                        description = "Content description to match.",
+                        required = false
+                    ),
+                    ToolParameter(
+                        name = "hint_text",
+                        type = ToolParameterType.STRING,
+                        description = "Input hint text (e.g. \"Search settings\") to match.",
+                        required = false
+                    ),
+                    ToolParameter(
+                        name = "resource_id",
+                        type = ToolParameterType.STRING,
+                        description = "View resource ID suffix (e.g. search_src_text).",
+                        required = false
+                    ),
+                    ToolParameter(
+                        name = "text",
+                        type = ToolParameterType.STRING,
+                        description = "Text to type for set_text.",
+                        required = false
+                    ),
+                    ToolParameter(
+                        name = "x",
+                        type = ToolParameterType.INTEGER,
+                        description = "X coordinate for explicit tap_coordinates.",
+                        required = false
+                    ),
+                    ToolParameter(
+                        name = "y",
+                        type = ToolParameterType.INTEGER,
+                        description = "Y coordinate for explicit tap_coordinates.",
+                        required = false
+                    ),
+                    ToolParameter(
+                        name = "allow_coordinate_fallback",
+                        type = ToolParameterType.BOOLEAN,
+                        description = "Allow controlled node-bounds gesture tap fallback if ACTION_CLICK/focus fails.",
+                        required = false,
+                        defaultValue = "false"
+                    ),
+                    ToolParameter(
+                        name = "context",
+                        type = ToolParameterType.STRING,
+                        description = "Optional reason or screen context.",
+                        required = false
+                    )
+                ),
+                limitationNote = if (declared) {
+                    "Requires user-enabled \"NOVA UI Automation\" in Android Settings → Accessibility. On Android 13+ sideloaded APKs, unlock via App Info → ⋮ → Allow restricted settings."
+                } else {
+                    "BIND_ACCESSIBILITY_SERVICE is not declared in this APK build."
+                }
+            )
+        }
 
     override suspend fun execute(
         parameters: Map<String, String>,
         context: ToolExecutionContext
-    ): ToolResult = bridge.inspectActiveUi(parameters["context"])
+    ): ToolResult = bridge.executeUiAction(parameters)
 
     companion object {
         const val TOOL_ID = "ui_automation"

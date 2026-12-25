@@ -40,6 +40,7 @@ class CrossAppWorkflowTool(
                     "create_note_direct",
                     "share_to_app",
                     "execute_strategy",
+                    "test_settings_battery",
                     "list_strategies",
                     "automation_status"
                 )
@@ -86,6 +87,13 @@ class CrossAppWorkflowTool(
                 required = false,
                 defaultValue = "false",
                 description = "Allow last-resort Android Share Sheet chooser if no direct ComponentName target exists."
+            ),
+            ToolParameter(
+                name = "accessibility_only",
+                type = ToolParameterType.BOOLEAN,
+                required = false,
+                defaultValue = "false",
+                description = "Strictly require NovaAccessibilityService without substituting Intents, native APIs, or Shizuku."
             )
         )
     )
@@ -134,6 +142,19 @@ class CrossAppWorkflowTool(
                 )
             }
 
+            "test_settings_battery" -> {
+                val report = engine.runSettingsBatterySelfTest()
+                ToolResult(
+                    toolId = TOOL_ID,
+                    success = report.passed,
+                    summary = report.summary,
+                    data = report.toEvidenceMap() + mapOf("action" to "test_settings_battery"),
+                    errorType = if (report.passed) null else ToolErrorType.EXECUTION_FAILED,
+                    errorMessage = if (report.passed) null else report.failureReason,
+                    requiresUserAction = !report.passed
+                )
+            }
+
             "create_note_direct", "share_to_app", "execute_strategy" -> {
                 val capability = when (action) {
                     "create_note_direct" -> CrossAppCapability.CREATE_NOTE
@@ -141,6 +162,7 @@ class CrossAppWorkflowTool(
                     else -> parseCapability(parameters["capability"])
                 }
                 val allowChooser = parameters["allow_share_sheet"].equals("true", ignoreCase = true)
+                val accessibilityOnly = parameters["accessibility_only"].equals("true", ignoreCase = true)
                 val request = CrossAppRequest(
                     capability = capability,
                     targetAppQuery = parameters["target_app"]?.trim()?.takeIf { it.isNotEmpty() },
@@ -148,7 +170,8 @@ class CrossAppWorkflowTool(
                     targetContactOrAddress = parameters["contact"]?.trim()?.takeIf { it.isNotEmpty() },
                     title = parameters["title"]?.trim()?.takeIf { it.isNotEmpty() },
                     body = parameters["body"]?.trim()?.takeIf { it.isNotEmpty() },
-                    allowShareSheetFallback = allowChooser
+                    allowShareSheetFallback = if (accessibilityOnly) false else allowChooser,
+                    accessibilityOnly = accessibilityOnly
                 )
                 val result = engine.execute(request)
                 ToolResult(

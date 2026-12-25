@@ -43,7 +43,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.automation.AccessibilitySelfTestReport
 import com.example.automation.AccessibilityServiceStatus
+import com.example.automation.SelfTestStepStatus
 import com.example.domain.model.AppLanguage
 import com.example.domain.model.AppThemeMode
 import com.example.presentation.components.NovaSurfaceCard
@@ -168,6 +170,8 @@ fun SettingsScreen(
                 item {
                     AccessibilityUiAutomationCard(
                         status = a11y,
+                        selfTestRunning = state.accessibilitySelfTestRunning,
+                        selfTestReport = state.accessibilitySelfTestReport,
                         onOpenAccessibilitySettings = {
                             runCatching {
                                 context.startActivity(
@@ -176,7 +180,9 @@ fun SettingsScreen(
                                 )
                             }
                         },
-                        onRefresh = viewModel::refreshAccessibilityStatus
+                        onRefresh = viewModel::refreshAccessibilityStatus,
+                        onRunSelfTest = viewModel::runAccessibilitySelfTest,
+                        onCancelSelfTest = viewModel::cancelAccessibilitySelfTest
                     )
                 }
             }
@@ -485,8 +491,12 @@ private fun SettingsToggleRow(
 @Composable
 private fun AccessibilityUiAutomationCard(
     status: AccessibilityServiceStatus,
+    selfTestRunning: Boolean,
+    selfTestReport: AccessibilitySelfTestReport?,
     onOpenAccessibilitySettings: () -> Unit,
-    onRefresh: () -> Unit
+    onRefresh: () -> Unit,
+    onRunSelfTest: () -> Unit,
+    onCancelSelfTest: () -> Unit
 ) {
     val pillLabel = when {
         status.isUiAutomationAvailable -> "Available"
@@ -549,6 +559,74 @@ private fun AccessibilityUiAutomationCard(
                     .testTag("settings_open_accessibility_button")
             ) {
                 Text("Open Accessibility Settings")
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        if (selfTestRunning) {
+            OutlinedButton(
+                onClick = onCancelSelfTest,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_cancel_accessibility_test_button")
+            ) {
+                Text("Cancel Self-Test (Running…)")
+            }
+        } else {
+            OutlinedButton(
+                onClick = onRunSelfTest,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_run_accessibility_test_button")
+            ) {
+                Text("Run Settings → Battery Accessibility Test")
+            }
+        }
+        if (selfTestReport != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Accessibility-Only Test Result",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                StatusPill(
+                    label = if (selfTestReport.passed) "PASS" else "FAIL",
+                    tone = if (selfTestReport.passed) StatusTone.SUCCESS else StatusTone.ERROR
+                )
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = selfTestReport.summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (selfTestReport.passed) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.error
+                },
+                modifier = Modifier.testTag("settings_accessibility_test_summary")
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            selfTestReport.steps.forEach { step ->
+                val statusTag = when (step.status) {
+                    SelfTestStepStatus.PASS -> "PASS"
+                    SelfTestStepStatus.FAIL -> "FAIL"
+                    SelfTestStepStatus.SKIPPED -> "SKIP"
+                }
+                Text(
+                    text = "${step.number}. [$statusTag] ${step.name}: ${step.detail}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (step.status == SelfTestStepStatus.FAIL) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
             }
         }
     }

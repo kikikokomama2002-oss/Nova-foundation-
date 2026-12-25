@@ -30,7 +30,8 @@ object UiElementFinder {
         val anchorNode = selector.nearLabel?.let { label ->
             visibleNodes.firstOrNull {
                 it.text?.contains(label, ignoreCase = true) == true ||
-                    it.contentDescription?.contains(label, ignoreCase = true) == true
+                    it.contentDescription?.contains(label, ignoreCase = true) == true ||
+                    it.hintText?.contains(label, ignoreCase = true) == true
             }
         }
 
@@ -38,9 +39,14 @@ object UiElementFinder {
             if (!selector.packageName.isNullOrBlank() && !node.packageName.equals(selector.packageName, ignoreCase = true)) {
                 return@mapNotNull null
             }
-            if (selector.requireEditable && !node.isEditable) return@mapNotNull null
-            if (selector.requireClickable && !node.isClickable) return@mapNotNull null
-            if (selector.requireScrollable && !node.isScrollable) return@mapNotNull null
+            if (selector.requireEditable && !node.isEffectivelyEditable) return@mapNotNull null
+            if (selector.requireClickable) {
+                val clickableOk = if (selector.allowClickableAncestor) node.isEffectivelyClickable else node.isClickable
+                if (!clickableOk) return@mapNotNull null
+            }
+            if (selector.requireScrollable && !(node.isScrollable || node.supportsScrollForward || node.supportsScrollBackward)) {
+                return@mapNotNull null
+            }
             if (!selector.classNameContains.isNullOrBlank() &&
                 !node.className.contains(selector.classNameContains, ignoreCase = true)
             ) {
@@ -65,6 +71,7 @@ object UiElementFinder {
             if (!selector.exactText.isNullOrBlank()) {
                 val t = node.text?.trim().orEmpty()
                 val d = node.contentDescription?.trim().orEmpty()
+                val h = node.hintText?.trim().orEmpty()
                 when {
                     t.equals(selector.exactText, ignoreCase = true) -> {
                         score += 0.50
@@ -74,6 +81,10 @@ object UiElementFinder {
                         score += 0.48
                         reasons.add("exact_desc")
                     }
+                    h.equals(selector.exactText, ignoreCase = true) -> {
+                        score += 0.44
+                        reasons.add("exact_hint")
+                    }
                     else -> return@mapNotNull null
                 }
             }
@@ -81,6 +92,7 @@ object UiElementFinder {
             if (!selector.containsText.isNullOrBlank()) {
                 val t = node.text.orEmpty()
                 val d = node.contentDescription.orEmpty()
+                val h = node.hintText.orEmpty()
                 when {
                     t.contains(selector.containsText, ignoreCase = true) -> {
                         score += 0.38
@@ -89,6 +101,10 @@ object UiElementFinder {
                     d.contains(selector.containsText, ignoreCase = true) -> {
                         score += 0.35
                         reasons.add("contains_desc")
+                    }
+                    h.contains(selector.containsText, ignoreCase = true) -> {
+                        score += 0.33
+                        reasons.add("contains_hint")
                     }
                     else -> return@mapNotNull null
                 }
@@ -109,15 +125,35 @@ object UiElementFinder {
                 }
             }
 
-            if (selector.requireEditable && node.isEditable) {
-                score += 0.25
+            if (!selector.hintText.isNullOrBlank()) {
+                val h = node.hintText.orEmpty()
+                when {
+                    h.equals(selector.hintText, ignoreCase = true) -> {
+                        score += 0.42
+                        reasons.add("exact_hint")
+                    }
+                    h.contains(selector.hintText, ignoreCase = true) -> {
+                        score += 0.34
+                        reasons.add("contains_hint")
+                    }
+                    else -> return@mapNotNull null
+                }
+            }
+
+            if (selector.requireEditable && node.isEffectivelyEditable) {
+                score += if (node.isEditable) 0.25 else 0.20
                 reasons.add("editable")
             }
-            if (selector.requireClickable && node.isClickable) {
-                score += 0.15
-                reasons.add("clickable")
+            if (selector.requireClickable) {
+                if (node.isClickable || node.supportsClick) {
+                    score += 0.16
+                    reasons.add("clickable")
+                } else if (selector.allowClickableAncestor && node.hasClickableAncestor) {
+                    score += 0.12
+                    reasons.add("clickable_ancestor")
+                }
             }
-            if (selector.requireScrollable && node.isScrollable) {
+            if (selector.requireScrollable && (node.isScrollable || node.supportsScrollForward || node.supportsScrollBackward)) {
                 score += 0.15
                 reasons.add("scrollable")
             }
@@ -149,8 +185,10 @@ object UiElementFinder {
             )
         }
 
-        val top = candidates.first()
-        val closeTie = candidates.drop(1).filter { (top.score - it.score) < 0.05 && top.score < 0.90 }
+        // Deduplicate parent/child matches that share the exact same label and overlapping bounds
+        val deduped = deduplicateNestedMatches(candidates)
+        val top = deduped.first()
+        val closeTie = deduped.drop(1).filter { (top.score - it.score) < 0.05 && top.score < 0.90 }
         return if (closeTie.isNotEmpty() && !selector.requireScrollable) {
             UiNodeMatchResult.Ambiguous(listOf(top) + closeTie.take(4))
         } else {
@@ -158,8 +196,40 @@ object UiElementFinder {
         }
     }
 
+    fun findNodeById(snapshot: UiScreenSnapshot, nodeId: String): AccessibleNode? =
+        snapshot.allNodes.firstOrNull { it.nodeId == nodeId }
+
     fun findFirstScrollable(snapshot: UiScreenSnapshot): AccessibleNode? =
-        snapshot.allNodes.firstOrNull { it.isVisible && it.isEnabled && it.isScrollable }
+        snapshot.allNodes.firstOrNull {
+            it.isVisible && it.isEnabled && (it.isScrollable || it.supportsScrollForward || it.supportsScrollBackward)
+        }
+
+    private fun deduplicateNestedMatches(sorted: List<ScoredUiNode>): List<ScoredUiNode> {
+        if (sorted.size <= 1) return sorted
+        val kept = mutableListOf<ScoredUiNode>()
+        for (candidate in sorted) {
+            val isDuplicateNested = kept.any { existing ->
+                val sameLabel = existing.node.text.orEmpty().equals(candidate.node.text.orEmpty(), ignoreCase = true) &&
+                    existing.node.contentDescription.orEmpty().equals(candidate.node.contentDescription.orEmpty(), ignoreCase = true)
+                val bothValidBounds = existing.node.bounds.isValid && candidate.node.bounds.isValid
+                val contains = bothValidBounds && (
+                    encloses(existing.node.bounds, candidate.node.bounds) ||
+                        encloses(candidate.node.bounds, existing.node.bounds)
+                    )
+                val ancestorLink = existing.node.flatten().any { it.nodeId == candidate.node.nodeId } ||
+                    candidate.node.flatten().any { it.nodeId == existing.node.nodeId }
+                (sameLabel && contains) || (sameLabel && ancestorLink)
+            }
+            if (!isDuplicateNested) {
+                kept.add(candidate)
+            }
+        }
+        return kept
+    }
+
+    private fun encloses(outer: NodeBounds, inner: NodeBounds): Boolean =
+        outer.left <= inner.left && outer.top <= inner.top &&
+            outer.right >= inner.right && outer.bottom >= inner.bottom
 
     private fun manhattanDistance(a: NodeBounds, b: NodeBounds): Int =
         abs(a.centerX - b.centerX) + abs(a.centerY - b.centerY)

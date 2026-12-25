@@ -3,8 +3,10 @@ package com.example.presentation.settings
 import android.os.Build
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.automation.AccessibilitySelfTestReport
 import com.example.automation.AccessibilityServiceStatus
 import com.example.automation.AccessibilityUiAutomationBridge
+import kotlinx.coroutines.Job
 import com.example.domain.model.AgentPerformanceTelemetry
 import com.example.domain.model.AiProviderType
 import com.example.domain.model.AppLanguage
@@ -54,7 +56,9 @@ data class SettingsUiState(
     val safFolderLabel: String? = null,
     val safStatusSummary: String = "Not Granted",
     val safFeedback: String? = null,
-    val accessibilityStatus: AccessibilityServiceStatus? = null
+    val accessibilityStatus: AccessibilityServiceStatus? = null,
+    val accessibilitySelfTestRunning: Boolean = false,
+    val accessibilitySelfTestReport: AccessibilitySelfTestReport? = null
 )
 
 class SettingsViewModel(
@@ -88,6 +92,9 @@ class SettingsViewModel(
     private val safRevisionFlow = MutableStateFlow(0)
     private val safFeedbackFlow = MutableStateFlow<String?>(null)
     private val accessibilityRevisionFlow = MutableStateFlow(0)
+    private val accessibilitySelfTestRunningFlow = MutableStateFlow(false)
+    private val accessibilitySelfTestReportFlow = MutableStateFlow<AccessibilitySelfTestReport?>(null)
+    private var selfTestJob: Job? = null
 
     private val snapshotsFlow = reliabilityRepository?.observeReliabilitySnapshots(5) ?: flowOf(emptyList())
     private val candidatesFlow = reliabilityRepository?.observeImprovementCandidates() ?: flowOf(emptyList())
@@ -117,13 +124,21 @@ class SettingsViewModel(
         )
     }
 
+    private val accessibilitySliceFlow = combine(
+        accessibilityRevisionFlow,
+        accessibilitySelfTestRunningFlow,
+        accessibilitySelfTestReportFlow
+    ) { _, running, report ->
+        Triple(uiAutomationBridge?.getServiceStatus(), running, report)
+    }
+
     val uiState: StateFlow<SettingsUiState> = combine(
         preferencesRepository.preferencesFlow,
         feedbackFlow,
         reliabilitySliceFlow,
         safSliceFlow,
-        accessibilityRevisionFlow
-    ) { prefs, feedback, rel, saf, _ ->
+        accessibilitySliceFlow
+    ) { prefs, feedback, rel, saf, a11y ->
         SettingsUiState(
             preferences = prefs,
             feedbackMessage = feedback,
@@ -137,7 +152,9 @@ class SettingsViewModel(
             safFolderLabel = saf.second,
             safStatusSummary = saf.third.first,
             safFeedback = saf.third.second,
-            accessibilityStatus = uiAutomationBridge?.getServiceStatus()
+            accessibilityStatus = a11y.first,
+            accessibilitySelfTestRunning = a11y.second,
+            accessibilitySelfTestReport = a11y.third
         )
     }.stateIn(
         scope = viewModelScope,
@@ -153,6 +170,31 @@ class SettingsViewModel(
 
     fun refreshAccessibilityStatus() {
         accessibilityRevisionFlow.value += 1
+    }
+
+    fun runAccessibilitySelfTest() {
+        val bridge = uiAutomationBridge ?: return
+        if (accessibilitySelfTestRunningFlow.value) return
+        selfTestJob?.cancel()
+        accessibilitySelfTestRunningFlow.value = true
+        accessibilitySelfTestReportFlow.value = null
+        selfTestJob = viewModelScope.launch {
+            try {
+                val report = bridge.runSettingsBatterySelfTest(
+                    isCancelled = { selfTestJob?.isActive == false }
+                )
+                accessibilitySelfTestReportFlow.value = report
+                accessibilityRevisionFlow.value += 1
+                feedbackFlow.value = report.summary
+            } finally {
+                accessibilitySelfTestRunningFlow.value = false
+            }
+        }
+    }
+
+    fun cancelAccessibilitySelfTest() {
+        selfTestJob?.cancel()
+        accessibilitySelfTestRunningFlow.value = false
     }
 
     fun persistSafTreeUri(uriString: String) {

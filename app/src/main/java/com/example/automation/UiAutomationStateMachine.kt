@@ -1,6 +1,5 @@
 package com.example.automation
 
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 
 /**
@@ -9,12 +8,18 @@ import kotlinx.coroutines.delay
 interface UiAutomationDriver {
     val isConnected: Boolean
     val driverLabel: String
+    val lastActionError: String?
+        get() = null
     suspend fun captureScreen(): UiScreenSnapshot?
     suspend fun performClick(nodeId: String): Boolean
     suspend fun performSetText(nodeId: String, text: String): Boolean
     suspend fun performScroll(nodeId: String, forward: Boolean): Boolean
     suspend fun performBack(): Boolean
     suspend fun performTapCoordinates(x: Int, y: Int): Boolean
+    suspend fun performFocus(nodeId: String): Boolean = false
+    suspend fun performImeEnter(nodeId: String): Boolean = false
+    suspend fun performHome(): Boolean = false
+    suspend fun performRecents(): Boolean = false
 }
 
 /**
@@ -25,8 +30,8 @@ interface UiAutomationDriver {
  *   -> WAITING_FOR_TRANSITION -> VERIFYING_STATE -> next step / COMPLETED
  *
  * Never clicks blindly on unexpected screens: handles permission prompts,
- * dismissible dialogs, missing elements, app switches/crashes, timeouts,
- * bounded retries, recovery, partial results, and cancellation honestly.
+ * dismissible dialogs, missing/stale elements, mid-run disconnection, timeouts,
+ * bounded retries, controlled node-bounds coordinate fallback, and cancellation honestly.
  */
 class UiAutomationStateMachine(
     private val driver: UiAutomationDriver,
@@ -45,18 +50,14 @@ class UiAutomationStateMachine(
         var lastSnapshot: UiScreenSnapshot? = null
 
         if (!driver.isConnected) {
-            return UiAutomationRunReport(
-                completed = false,
-                finalState = UiAutomationRunState.PAUSED_FOR_USER,
+            return disconnectedReport(
+                failedStepId = steps.firstOrNull()?.stepId,
                 reachedStage = WorkflowStage.BLOCKED,
                 completedStepIds = emptyList(),
-                failedStepId = steps.firstOrNull()?.stepId,
-                failureReason = "Accessibility UI automation driver (${driver.driverLabel}) is not connected.",
-                manualInterventionRequired = true,
-                manualInterventionReason = ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED,
                 usedCoordinateFallback = false,
                 lastSnapshot = null,
-                transitions = emptyList()
+                transitions = emptyList(),
+                detail = "Accessibility UI automation driver (${driver.driverLabel}) is not connected."
             )
         }
 
@@ -78,28 +79,17 @@ class UiAutomationStateMachine(
 
         for (step in steps) {
             if (isCancelled()) {
-                transitions.add(
-                    UiStateTransitionRecord(
-                        step.stepId,
-                        UiAutomationRunState.CANCELLED,
-                        step.action.label,
-                        lastSnapshot?.packageName,
-                        "Cancelled by user",
-                        timestampMs = clockFn()
-                    )
-                )
-                return UiAutomationRunReport(
-                    completed = false,
-                    finalState = UiAutomationRunState.CANCELLED,
+                return cancelledReport(step, reachedStage, completedStepIds, usedCoordinateFallback, lastSnapshot, transitions)
+            }
+            if (!driver.isConnected) {
+                return disconnectedReport(
+                    failedStepId = step.stepId,
                     reachedStage = reachedStage,
                     completedStepIds = completedStepIds,
-                    failedStepId = step.stepId,
-                    failureReason = "Workflow cancelled by user.",
-                    manualInterventionRequired = false,
-                    manualInterventionReason = ManualInterventionReason.NONE,
                     usedCoordinateFallback = usedCoordinateFallback,
                     lastSnapshot = lastSnapshot,
-                    transitions = transitions
+                    transitions = transitions,
+                    detail = "AccessibilityService disconnected before step \"${step.description}\"."
                 )
             }
 
@@ -111,7 +101,18 @@ class UiAutomationStateMachine(
             while (attempt <= step.maxRetries && !stepSucceeded) {
                 attempt++
                 if (isCancelled()) {
-                    throw CancellationException("UI automation cancelled.")
+                    return cancelledReport(step, reachedStage, completedStepIds, usedCoordinateFallback, lastSnapshot, transitions)
+                }
+                if (!driver.isConnected) {
+                    return disconnectedReport(
+                        failedStepId = step.stepId,
+                        reachedStage = reachedStage,
+                        completedStepIds = completedStepIds,
+                        usedCoordinateFallback = usedCoordinateFallback,
+                        lastSnapshot = lastSnapshot,
+                        transitions = transitions,
+                        detail = "AccessibilityService disconnected during step \"${step.description}\"."
+                    )
                 }
 
                 // 1. Wait for expected pre-condition screen (recovering from permission prompts / dismissible dialogs)
@@ -128,6 +129,23 @@ class UiAutomationStateMachine(
                 )
 
                 when (readySnapshot) {
+                    is ScreenWaitResult.Cancelled -> {
+                        return cancelledReport(step, reachedStage, completedStepIds, usedCoordinateFallback, lastSnapshot, transitions)
+                    }
+
+                    is ScreenWaitResult.Disconnected -> {
+                        lastSnapshot = readySnapshot.lastSnapshot
+                        return disconnectedReport(
+                            failedStepId = step.stepId,
+                            reachedStage = reachedStage,
+                            completedStepIds = completedStepIds,
+                            usedCoordinateFallback = usedCoordinateFallback,
+                            lastSnapshot = lastSnapshot,
+                            transitions = transitions,
+                            detail = "AccessibilityService disconnected while waiting for pre-condition of \"${step.description}\"."
+                        )
+                    }
+
                     is ScreenWaitResult.PermissionPrompt -> {
                         lastSnapshot = readySnapshot.snapshot
                         transitions.add(
@@ -178,12 +196,25 @@ class UiAutomationStateMachine(
                     }
                 }
 
-                // 2. Execute semantic action (coordinate fallback only when explicitly specified)
+                // 2. Execute semantic action (with controlled node-bounds gesture fallback if enabled)
                 val execOutcome = executeAction(step, lastSnapshot!!, transitions)
                 if (execOutcome.usedCoordinates) usedCoordinateFallback = true
                 if (!execOutcome.success) {
+                    if (!driver.isConnected) {
+                        return disconnectedReport(
+                            failedStepId = step.stepId,
+                            reachedStage = reachedStage,
+                            completedStepIds = completedStepIds,
+                            usedCoordinateFallback = usedCoordinateFallback,
+                            lastSnapshot = lastSnapshot,
+                            transitions = transitions,
+                            detail = "AccessibilityService disconnected while executing \"${step.description}\"."
+                        )
+                    }
                     stepFailureReason = execOutcome.reason
                     stepIntervention = execOutcome.interventionReason
+                    val isStale = execOutcome.reason.contains("stale", ignoreCase = true) ||
+                        execOutcome.reason.contains("detached", ignoreCase = true)
                     transitions.add(
                         UiStateTransitionRecord(
                             step.stepId,
@@ -194,7 +225,10 @@ class UiAutomationStateMachine(
                             },
                             step.action.label,
                             lastSnapshot?.packageName,
-                            "Action failed (attempt $attempt/${step.maxRetries + 1}): ${execOutcome.reason}",
+                            buildString {
+                                if (isStale) append("Stale node detected; recapturing tree. ")
+                                append("Action failed (attempt $attempt/${step.maxRetries + 1}): ${execOutcome.reason}")
+                            },
                             usedCoordinateFallback = execOutcome.usedCoordinates,
                             timestampMs = clockFn()
                         )
@@ -218,10 +252,14 @@ class UiAutomationStateMachine(
                     continue
                 }
 
-                // 3. Wait for transition and verify expected post-condition
+                // 3. For SetText, explicitly verify the updated tree shows the entered text when requested
+                val setTextExpected = (step.action as? UiAutomationAction.SetText)?.text
+                val requiredTextAfter = step.expectedTextAfter ?: if (step.verifyTextEntered) setTextExpected else null
+
+                // 4. Wait for transition and verify expected post-condition
                 val postCheck = waitForScreen(
                     expectedPackage = step.expectedPackageAfter,
-                    expectedText = step.expectedTextAfter,
+                    expectedText = requiredTextAfter,
                     timeoutMs = step.timeoutMs,
                     pollIntervalMs = step.pollIntervalMs,
                     dismissibleDialogs = step.dismissibleDialogTexts,
@@ -229,9 +267,27 @@ class UiAutomationStateMachine(
                     actionLabel = step.action.label,
                     transitions = transitions,
                     isCancelled = isCancelled,
-                    stateLabel = UiAutomationRunState.WAITING_FOR_TRANSITION
+                    stateLabel = UiAutomationRunState.WAITING_FOR_TRANSITION,
+                    verifyEditableContains = if (step.verifyTextEntered && setTextExpected != null) setTextExpected else null
                 )
                 when (postCheck) {
+                    is ScreenWaitResult.Cancelled -> {
+                        return cancelledReport(step, reachedStage, completedStepIds, usedCoordinateFallback, lastSnapshot, transitions)
+                    }
+
+                    is ScreenWaitResult.Disconnected -> {
+                        lastSnapshot = postCheck.lastSnapshot
+                        return disconnectedReport(
+                            failedStepId = step.stepId,
+                            reachedStage = reachedStage,
+                            completedStepIds = completedStepIds,
+                            usedCoordinateFallback = usedCoordinateFallback,
+                            lastSnapshot = lastSnapshot,
+                            transitions = transitions,
+                            detail = "AccessibilityService disconnected while verifying \"${step.description}\"."
+                        )
+                    }
+
                     is ScreenWaitResult.Ready -> {
                         lastSnapshot = postCheck.snapshot
                         stepSucceeded = true
@@ -253,6 +309,7 @@ class UiAutomationStateMachine(
                             )
                         )
                     }
+
                     is ScreenWaitResult.PermissionPrompt -> {
                         lastSnapshot = postCheck.snapshot
                         return UiAutomationRunReport(
@@ -269,6 +326,7 @@ class UiAutomationStateMachine(
                             transitions = transitions
                         )
                     }
+
                     is ScreenWaitResult.TimedOut -> {
                         lastSnapshot = postCheck.lastSnapshot
                         stepFailureReason = "Post-action state not confirmed: ${postCheck.reason}"
@@ -284,6 +342,7 @@ class UiAutomationStateMachine(
                                 timestampMs = clockFn()
                             )
                         )
+                        if (attempt <= step.maxRetries) delayFn(step.pollIntervalMs)
                     }
                 }
             }
@@ -324,10 +383,83 @@ class UiAutomationStateMachine(
         )
     }
 
+    private fun cancelledReport(
+        step: UiAutomationStepSpec,
+        reachedStage: WorkflowStage,
+        completedStepIds: List<String>,
+        usedCoordinateFallback: Boolean,
+        lastSnapshot: UiScreenSnapshot?,
+        transitions: MutableList<UiStateTransitionRecord>
+    ): UiAutomationRunReport {
+        transitions.add(
+            UiStateTransitionRecord(
+                step.stepId,
+                UiAutomationRunState.CANCELLED,
+                step.action.label,
+                lastSnapshot?.packageName,
+                "Cancelled by user",
+                usedCoordinateFallback = usedCoordinateFallback,
+                timestampMs = clockFn()
+            )
+        )
+        return UiAutomationRunReport(
+            completed = false,
+            finalState = UiAutomationRunState.CANCELLED,
+            reachedStage = reachedStage,
+            completedStepIds = completedStepIds,
+            failedStepId = step.stepId,
+            failureReason = "Workflow cancelled by user.",
+            manualInterventionRequired = false,
+            manualInterventionReason = ManualInterventionReason.NONE,
+            usedCoordinateFallback = usedCoordinateFallback,
+            lastSnapshot = lastSnapshot,
+            transitions = transitions
+        )
+    }
+
+    private fun disconnectedReport(
+        failedStepId: String?,
+        reachedStage: WorkflowStage,
+        completedStepIds: List<String>,
+        usedCoordinateFallback: Boolean,
+        lastSnapshot: UiScreenSnapshot?,
+        transitions: List<UiStateTransitionRecord>,
+        detail: String
+    ): UiAutomationRunReport {
+        val updatedTransitions = if (failedStepId != null) {
+            transitions + UiStateTransitionRecord(
+                stepId = failedStepId,
+                state = UiAutomationRunState.PAUSED_FOR_USER,
+                actionLabel = "connection_check",
+                screenPackage = lastSnapshot?.packageName,
+                outcome = detail,
+                usedCoordinateFallback = usedCoordinateFallback,
+                timestampMs = clockFn()
+            )
+        } else {
+            transitions
+        }
+        return UiAutomationRunReport(
+            completed = false,
+            finalState = UiAutomationRunState.PAUSED_FOR_USER,
+            reachedStage = reachedStage,
+            completedStepIds = completedStepIds,
+            failedStepId = failedStepId,
+            failureReason = detail,
+            manualInterventionRequired = true,
+            manualInterventionReason = ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED,
+            usedCoordinateFallback = usedCoordinateFallback,
+            lastSnapshot = lastSnapshot,
+            transitions = updatedTransitions
+        )
+    }
+
     private sealed interface ScreenWaitResult {
         data class Ready(val snapshot: UiScreenSnapshot) : ScreenWaitResult
         data class PermissionPrompt(val snapshot: UiScreenSnapshot) : ScreenWaitResult
         data class TimedOut(val lastSnapshot: UiScreenSnapshot?, val reason: String) : ScreenWaitResult
+        data class Disconnected(val lastSnapshot: UiScreenSnapshot?) : ScreenWaitResult
+        data object Cancelled : ScreenWaitResult
     }
 
     private suspend fun waitForScreen(
@@ -340,14 +472,16 @@ class UiAutomationStateMachine(
         actionLabel: String,
         transitions: MutableList<UiStateTransitionRecord>,
         isCancelled: () -> Boolean,
-        stateLabel: UiAutomationRunState = UiAutomationRunState.WAITING_FOR_EXPECTED_SCREEN
+        stateLabel: UiAutomationRunState = UiAutomationRunState.WAITING_FOR_EXPECTED_SCREEN,
+        verifyEditableContains: String? = null
     ): ScreenWaitResult {
         val deadline = clockFn() + timeoutMs.coerceAtLeast(100L)
         var last: UiScreenSnapshot? = null
         var dismissedCount = 0
 
         while (true) {
-            if (isCancelled()) throw CancellationException("Cancelled while waiting for screen.")
+            if (isCancelled()) return ScreenWaitResult.Cancelled
+            if (!driver.isConnected) return ScreenWaitResult.Disconnected(last)
             val snap = driver.captureScreen()
             last = snap
             if (snap != null) {
@@ -358,8 +492,19 @@ class UiAutomationStateMachine(
                 val pkgMatches = expectedPackage.isNullOrBlank() ||
                     snap.packageName.equals(expectedPackage, ignoreCase = true)
                 val textMatches = expectedText.isNullOrBlank() || snap.containsText(expectedText)
+                val editableOk = verifyEditableContains.isNullOrBlank() || snap.allNodes.any {
+                    it.isVisible && it.isEffectivelyEditable &&
+                        it.text?.contains(verifyEditableContains, ignoreCase = true) == true
+                }
 
-                if (pkgMatches && textMatches) {
+                if (pkgMatches && textMatches && (editableOk || !expectedText.isNullOrBlank() && verifyEditableContains == null)) {
+                    return ScreenWaitResult.Ready(snap)
+                }
+                // Fallback: if no editable node exposes updated text in a custom canvas/WebView but the text appears cleanly on screen,
+                // only treat editableOk strictly when an editable node is present on the screen.
+                if (pkgMatches && textMatches && !verifyEditableContains.isNullOrBlank() &&
+                    snap.allNodes.none { it.isVisible && it.isEffectivelyEditable }
+                ) {
                     return ScreenWaitResult.Ready(snap)
                 }
 
@@ -394,6 +539,7 @@ class UiAutomationStateMachine(
                     append("Timed out waiting for ")
                     append(expectedPackage ?: "any package")
                     if (!expectedText.isNullOrBlank()) append(" containing \"$expectedText\"")
+                    if (!verifyEditableContains.isNullOrBlank()) append(" (editable input verifying \"$verifyEditableContains\")")
                     append(" (saw ")
                     append(last?.packageName ?: "no screen")
                     append(").")
@@ -437,23 +583,99 @@ class UiAutomationStateMachine(
 
             is UiAutomationAction.NavigateBack -> {
                 val ok = driver.performBack()
-                ActionOutcome(ok, if (ok) "Navigated back" else "Back action rejected by driver")
+                ActionOutcome(ok, if (ok) "Navigated back" else (driver.lastActionError ?: "Back action rejected by driver"))
+            }
+
+            is UiAutomationAction.NavigateHome -> {
+                val ok = driver.performHome()
+                ActionOutcome(ok, if (ok) "Navigated home" else (driver.lastActionError ?: "Home action rejected by driver"))
+            }
+
+            is UiAutomationAction.NavigateRecents -> {
+                val ok = driver.performRecents()
+                ActionOutcome(ok, if (ok) "Opened recents" else (driver.lastActionError ?: "Recents action rejected by driver"))
+            }
+
+            is UiAutomationAction.Focus -> when (val m = UiElementFinder.find(snapshot, action.selector)) {
+                is UiNodeMatchResult.Matched -> {
+                    val ok = driver.performFocus(m.candidate.node.nodeId)
+                    ActionOutcome(ok, if (ok) "Focused node" else (driver.lastActionError ?: "performFocus returned false"))
+                }
+                is UiNodeMatchResult.Ambiguous -> ActionOutcome(
+                    success = false,
+                    reason = "Ambiguous focus target (${m.candidates.size} nodes matched ${action.selector.describe()}).",
+                    stopImmediately = true,
+                    interventionReason = ManualInterventionReason.AMBIGUOUS_TARGET
+                )
+                is UiNodeMatchResult.NotFound -> ActionOutcome(false, m.reason)
+            }
+
+            is UiAutomationAction.ImeEnter -> {
+                val node = if (action.selector != null) {
+                    (UiElementFinder.find(snapshot, action.selector) as? UiNodeMatchResult.Matched)?.candidate?.node
+                } else {
+                    snapshot.allNodes.firstOrNull { it.isVisible && (it.isFocused || it.isEffectivelyEditable) }
+                }
+                if (node == null) {
+                    ActionOutcome(false, "No focused or editable node found for IME Enter.")
+                } else {
+                    val ok = driver.performImeEnter(node.nodeId)
+                    ActionOutcome(ok, if (ok) "IME Enter sent" else (driver.lastActionError ?: "performImeEnter returned false"))
+                }
             }
 
             is UiAutomationAction.Click -> when (val m = UiElementFinder.find(snapshot, action.selector)) {
                 is UiNodeMatchResult.Matched -> {
-                    val ok = driver.performClick(m.candidate.node.nodeId)
-                    transitions.add(
-                        UiStateTransitionRecord(
-                            step.stepId,
-                            UiAutomationRunState.EXECUTING_ACTION,
-                            action.label,
-                            snapshot.packageName,
-                            if (ok) "Clicked node (${m.candidate.matchedBy})" else "Driver failed to click node",
-                            timestampMs = clockFn()
+                    val node = m.candidate.node
+                    val ok = driver.performClick(node.nodeId)
+                    if (ok) {
+                        transitions.add(
+                            UiStateTransitionRecord(
+                                step.stepId,
+                                UiAutomationRunState.EXECUTING_ACTION,
+                                action.label,
+                                snapshot.packageName,
+                                "Clicked node ${node.nodeId} (${m.candidate.matchedBy})",
+                                timestampMs = clockFn()
+                            )
                         )
-                    )
-                    ActionOutcome(ok, if (ok) "Clicked" else "performClick returned false")
+                        ActionOutcome(true, "Clicked (${m.candidate.matchedBy})")
+                    } else if (step.allowCoordinateFallback && node.bounds.isValid) {
+                        val tapOk = driver.performTapCoordinates(node.bounds.centerX, node.bounds.centerY)
+                        transitions.add(
+                            UiStateTransitionRecord(
+                                step.stepId,
+                                UiAutomationRunState.EXECUTING_ACTION,
+                                action.label,
+                                snapshot.packageName,
+                                if (tapOk) {
+                                    "Node click failed; controlled bounds-tap succeeded at (${node.bounds.centerX},${node.bounds.centerY})"
+                                } else {
+                                    "Node click and bounds-tap fallback both failed: ${driver.lastActionError ?: "unknown"}"
+                                },
+                                usedCoordinateFallback = true,
+                                timestampMs = clockFn()
+                            )
+                        )
+                        ActionOutcome(
+                            success = tapOk,
+                            reason = if (tapOk) "Clicked via bounds gesture fallback" else (driver.lastActionError ?: "performClick and gesture fallback failed"),
+                            usedCoordinates = true
+                        )
+                    } else {
+                        val err = driver.lastActionError ?: "performClick returned false"
+                        transitions.add(
+                            UiStateTransitionRecord(
+                                step.stepId,
+                                UiAutomationRunState.EXECUTING_ACTION,
+                                action.label,
+                                snapshot.packageName,
+                                "Driver failed to click node ${node.nodeId}: $err",
+                                timestampMs = clockFn()
+                            )
+                        )
+                        ActionOutcome(false, err)
+                    }
                 }
                 is UiNodeMatchResult.Ambiguous -> ActionOutcome(
                     success = false,
@@ -466,18 +688,40 @@ class UiAutomationStateMachine(
 
             is UiAutomationAction.SetText -> when (val m = UiElementFinder.find(snapshot, action.selector)) {
                 is UiNodeMatchResult.Matched -> {
-                    val ok = driver.performSetText(m.candidate.node.nodeId, action.text)
+                    val node = m.candidate.node
+                    var ok = driver.performSetText(node.nodeId, action.text)
+                    var usedCoords = false
+                    if (!ok && step.allowCoordinateFallback && node.bounds.isValid) {
+                        // Tap to focus custom search bars / editors, then retry ACTION_SET_TEXT once.
+                        if (driver.performTapCoordinates(node.bounds.centerX, node.bounds.centerY)) {
+                            usedCoords = true
+                            delayFn(step.pollIntervalMs.coerceAtMost(250L))
+                            val refreshed = driver.captureScreen()
+                            val refreshedNode = refreshed?.let {
+                                (UiElementFinder.find(it, action.selector) as? UiNodeMatchResult.Matched)?.candidate?.node
+                            }
+                            if (refreshedNode != null) {
+                                ok = driver.performSetText(refreshedNode.nodeId, action.text)
+                            }
+                        }
+                    }
+                    val err = driver.lastActionError ?: "performSetText returned false"
                     transitions.add(
                         UiStateTransitionRecord(
                             step.stepId,
                             UiAutomationRunState.EXECUTING_ACTION,
                             action.label,
                             snapshot.packageName,
-                            if (ok) "Entered ${action.text.length} chars (${m.candidate.matchedBy})" else "Driver failed to set text",
+                            if (ok) {
+                                "Entered ${action.text.length} chars (${m.candidate.matchedBy}${if (usedCoords) ", focus-tap fallback" else ""})"
+                            } else {
+                                "Driver failed to set text: $err"
+                            },
+                            usedCoordinateFallback = usedCoords,
                             timestampMs = clockFn()
                         )
                     )
-                    ActionOutcome(ok, if (ok) "Text set" else "performSetText returned false")
+                    ActionOutcome(ok, if (ok) "Text set" else err, usedCoordinates = usedCoords)
                 }
                 is UiNodeMatchResult.Ambiguous -> ActionOutcome(
                     success = false,
@@ -495,7 +739,10 @@ class UiAutomationStateMachine(
                     UiElementFinder.findFirstScrollable(snapshot)
                 }
                 if (target == null) ActionOutcome(false, "No scrollable element found.")
-                else ActionOutcome(driver.performScroll(target.nodeId, forward = true), "Scroll forward executed")
+                else {
+                    val ok = driver.performScroll(target.nodeId, forward = true)
+                    ActionOutcome(ok, if (ok) "Scroll forward executed" else (driver.lastActionError ?: "performScroll(forward) returned false"))
+                }
             }
 
             is UiAutomationAction.ScrollBackward -> {
@@ -505,11 +752,17 @@ class UiAutomationStateMachine(
                     UiElementFinder.findFirstScrollable(snapshot)
                 }
                 if (target == null) ActionOutcome(false, "No scrollable element found.")
-                else ActionOutcome(driver.performScroll(target.nodeId, forward = false), "Scroll backward executed")
+                else {
+                    val ok = driver.performScroll(target.nodeId, forward = false)
+                    ActionOutcome(ok, if (ok) "Scroll backward executed" else (driver.lastActionError ?: "performScroll(backward) returned false"))
+                }
             }
 
             is UiAutomationAction.DismissDialog -> when (val m = UiElementFinder.find(snapshot, action.buttonSelector)) {
-                is UiNodeMatchResult.Matched -> ActionOutcome(driver.performClick(m.candidate.node.nodeId), "Dialog dismissed")
+                is UiNodeMatchResult.Matched -> {
+                    val ok = driver.performClick(m.candidate.node.nodeId)
+                    ActionOutcome(ok, if (ok) "Dialog dismissed" else (driver.lastActionError ?: "Failed to dismiss dialog"))
+                }
                 else -> ActionOutcome(false, "Dialog button [${action.buttonSelector.describe()}] not found.")
             }
 
@@ -521,12 +774,16 @@ class UiAutomationStateMachine(
                         UiAutomationRunState.EXECUTING_ACTION,
                         action.label,
                         snapshot.packageName,
-                        if (ok) "Coordinate fallback tap (${action.reason})" else "Coordinate tap failed",
+                        if (ok) "Coordinate fallback tap (${action.reason})" else "Coordinate tap failed: ${driver.lastActionError ?: "unknown"}",
                         usedCoordinateFallback = true,
                         timestampMs = clockFn()
                     )
                 )
-                ActionOutcome(ok, if (ok) "Coordinate tap sent" else "performTapCoordinates failed", usedCoordinates = true)
+                ActionOutcome(
+                    ok,
+                    if (ok) "Coordinate tap sent" else (driver.lastActionError ?: "performTapCoordinates failed"),
+                    usedCoordinates = true
+                )
             }
         }
     }

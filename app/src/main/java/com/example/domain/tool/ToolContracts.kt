@@ -53,8 +53,18 @@ interface UiAutomationBridge {
     val isServiceDeclared: Boolean
     val isServiceConnected: Boolean
     val statusSummary: String
+    val isEnabledInSettings: Boolean
+        get() = false
     fun listLimitations(): List<String>
     suspend fun inspectActiveUi(contextDescription: String?): ToolResult
+    suspend fun executeUiAction(parameters: Map<String, String>): ToolResult = ToolResult(
+        toolId = "ui_automation",
+        success = false,
+        summary = statusSummary,
+        errorType = com.example.domain.model.ToolErrorType.UNSUPPORTED_OPERATION,
+        errorMessage = "UI automation action execution is unavailable on this bridge.",
+        requiresUserAction = true
+    )
 }
 
 /**

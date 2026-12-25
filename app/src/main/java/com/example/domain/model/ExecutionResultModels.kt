@@ -12,6 +12,7 @@ enum class ExecutionMethod(val label: String, val isPrivileged: Boolean = false)
     SAF_PROVIDER("Scoped SAF DocumentProvider"),
     SHIZUKU_ADB("Shizuku Enhanced (ADB, UID 2000)", isPrivileged = true),
     SHIZUKU_ROOT("Shizuku Enhanced (Root, UID 0)", isPrivileged = true),
+    ACCESSIBILITY_SERVICE("Android AccessibilityService"),
     LOCAL_REGISTRY("Local Tool Registry"),
     UNAVAILABLE("Unavailable");
 

@@ -384,10 +384,21 @@ class NotesIntegrationAdapter(
             )
         }
 
-        val noAutoReason = if (uiDriver == null || !uiDriver.isConnected) {
+        val driverConnected = uiDriver != null && uiDriver.isConnected
+        val noAutoReason = if (!driverConnected) {
             ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
         } else {
             ManualInterventionReason.UNSUPPORTED_APP_FLOW
+        }
+        val remainingText = if (driverConnected) {
+            "Confirm and tap Save inside ${targetApp.appName} (AccessibilityService is connected, but no save-button workflow steps were provided for this app)."
+        } else {
+            "Confirm and tap Save inside ${targetApp.appName} (enable NOVA UI Automation in Accessibility Settings for automated save verification)."
+        }
+        val summaryText = if (driverConnected) {
+            "Opened ${targetApp.appName} directly with the prepared note (Share Sheet bypassed). AccessibilityService is connected, but no app-specific save steps were supplied so save state was not auto-verified."
+        } else {
+            "Opened ${targetApp.appName} directly with the prepared note (Share Sheet bypassed). Save state cannot be verified without an active AccessibilityService."
         }
         return CrossAppExecutionResult(
             success = true,
@@ -401,14 +412,15 @@ class NotesIntegrationAdapter(
             chooserBypassed = true,
             manualInterventionRequired = true,
             manualInterventionReason = noAutoReason,
-            remainingUserAction = "Confirm and tap Save inside ${targetApp.appName} (automatic save verification requires an active AccessibilityService).",
+            remainingUserAction = remainingText,
             verified = false,
-            summary = "Opened ${targetApp.appName} directly with the prepared note (Share Sheet bypassed). Save state cannot be verified without an active AccessibilityService.",
+            summary = summaryText,
             contentPreview = combinedText.take(240),
             metadata = mapOf(
                 "note_title" to title.ifBlank { "NOVA Note" },
                 "note_length_chars" to combinedText.length.toString(),
-                "intent_action" to intent.action.orEmpty()
+                "intent_action" to intent.action.orEmpty(),
+                "accessibility_connected" to driverConnected.toString()
             )
         )
     }
@@ -719,6 +731,7 @@ class MessagingIntegrationAdapter(
             if (resolutionNote != null) append(" $resolutionNote")
         }
 
+        val a11yConnected = uiDriver?.isConnected == true
         return CrossAppExecutionResult(
             success = true,
             stage = stage,
@@ -742,7 +755,8 @@ class MessagingIntegrationAdapter(
             metadata = mapOf(
                 ExecutionMethod.TARGET_RESOLVED_KEY to targetResolved.toString(),
                 ExecutionMethod.MESSAGE_COMPOSED_KEY to composed.toString(),
-                ExecutionMethod.MESSAGE_SENT_KEY to "false"
+                ExecutionMethod.MESSAGE_SENT_KEY to "false",
+                "accessibility_connected" to a11yConnected.toString()
             )
         )
     }

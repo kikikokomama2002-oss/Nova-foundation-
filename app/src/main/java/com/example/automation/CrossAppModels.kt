@@ -64,7 +64,8 @@ data class CrossAppRequest(
     val extras: Map<String, String> = emptyMap(),
     val automationSteps: List<UiAutomationStepSpec> = emptyList(),
     val allowShareSheetFallback: Boolean = false,
-    val preferDirectCompletion: Boolean = true
+    val preferDirectCompletion: Boolean = true,
+    val accessibilityOnly: Boolean = false
 )
 
 data class StrategyAttemptRecord(
@@ -163,8 +164,24 @@ data class AccessibleNode(
     val isVisible: Boolean = true,
     val isFocused: Boolean = false,
     val isChecked: Boolean = false,
+    val hintText: String? = null,
+    val hasClickableAncestor: Boolean = false,
+    val supportsClick: Boolean = false,
+    val supportsSetText: Boolean = false,
+    val supportsScrollForward: Boolean = false,
+    val supportsScrollBackward: Boolean = false,
+    val supportsImeEnter: Boolean = false,
     val children: List<AccessibleNode> = emptyList()
 ) {
+    val isEffectivelyClickable: Boolean
+        get() = isClickable || hasClickableAncestor || supportsClick
+
+    val isEffectivelyEditable: Boolean
+        get() = isEditable ||
+            supportsSetText ||
+            className.contains("EditText", ignoreCase = true) ||
+            className.contains("AutoCompleteTextView", ignoreCase = true)
+
     fun flatten(): List<AccessibleNode> = buildList {
         add(this@AccessibleNode)
         children.forEach { addAll(it.flatten()) }
@@ -215,12 +232,15 @@ data class UiNodeSelector(
     val requireEditable: Boolean = false,
     val requireScrollable: Boolean = false,
     val nearLabel: String? = null,
-    val packageName: String? = null
+    val packageName: String? = null,
+    val hintText: String? = null,
+    val allowClickableAncestor: Boolean = true
 ) {
     fun describe(): String = buildList {
         exactText?.let { add("text=\"$it\"") }
         containsText?.let { add("text~\"$it\"") }
         contentDescription?.let { add("desc~\"$it\"") }
+        hintText?.let { add("hint~\"$it\"") }
         resourceIdSuffix?.let { add("id=\"$it\"") }
         classNameContains?.let { add("class~\"$it\"") }
         if (requireEditable) add("editable")
@@ -249,8 +269,24 @@ sealed interface UiAutomationAction {
         override val label: String = "ScrollBackward(${selector?.describe() ?: "first scrollable"})"
     }
 
+    data class Focus(val selector: UiNodeSelector) : UiAutomationAction {
+        override val label: String = "Focus(${selector.describe()})"
+    }
+
+    data class ImeEnter(val selector: UiNodeSelector? = null) : UiAutomationAction {
+        override val label: String = "ImeEnter(${selector?.describe() ?: "focused"})"
+    }
+
     data object NavigateBack : UiAutomationAction {
         override val label: String = "NavigateBack"
+    }
+
+    data object NavigateHome : UiAutomationAction {
+        override val label: String = "NavigateHome"
+    }
+
+    data object NavigateRecents : UiAutomationAction {
+        override val label: String = "NavigateRecents"
     }
 
     data class WaitForScreen(val expectedPackage: String?, val expectedText: String? = null) : UiAutomationAction {
@@ -278,6 +314,8 @@ data class UiAutomationStepSpec(
     val timeoutMs: Long = 5_000L,
     val pollIntervalMs: Long = 200L,
     val maxRetries: Int = 2,
+    val allowCoordinateFallback: Boolean = false,
+    val verifyTextEntered: Boolean = true,
     val milestoneOnSuccess: WorkflowStage = WorkflowStage.DESTINATION_OPENED
 )
 
