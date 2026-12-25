@@ -1,0 +1,6 @@
+{
+  "name": "NOVA",
+  "description": "Foundational AI phone operator interface with encrypted OpenAI connectivity, persistent Room chat, tasks, permissions, memory, tools, activity logs, voice setup, and settings.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

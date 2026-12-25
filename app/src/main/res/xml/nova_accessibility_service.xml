@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Configuration for NOVA's optional AccessibilityService (com.example.automation.NovaAccessibilityService).
+    Registered in AndroidManifest.xml with BIND_ACCESSIBILITY_SERVICE for this personal sideloaded build.
+    Disabled by default until the user enables "NOVA UI Automation" in Android Settings → Accessibility.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewClicked|typeViewTextChanged|typeViewFocused"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds|flagIncludeNotImportantViews"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/nova_accessibility_service_description"
+    android:notificationTimeout="100" />
