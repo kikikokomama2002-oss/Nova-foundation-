@@ -144,7 +144,7 @@ object ToolCallProtocolAdapter {
         tools.forEach { tool ->
             val fn = JSONObject()
                 .put("name", tool.id)
-                .put("description", tool.description)
+                .put("description", formatToolDescription(tool))
                 .put("parameters", buildJsonSchemaObject(tool))
             arr.put(JSONObject().put("type", "function").put("function", fn))
         }
@@ -156,7 +156,7 @@ object ToolCallProtocolAdapter {
         tools.forEach { tool ->
             val decl = JSONObject()
                 .put("name", tool.id)
-                .put("description", tool.description)
+                .put("description", formatToolDescription(tool))
             // Gemini v1beta rejects OBJECT schemas with empty properties map with HTTP 400.
             if (tool.parameters.isNotEmpty()) {
                 decl.put("parameters", buildJsonSchemaObject(tool))
@@ -172,11 +172,29 @@ object ToolCallProtocolAdapter {
             arr.put(
                 JSONObject()
                     .put("name", tool.id)
-                    .put("description", tool.description)
+                    .put("description", formatToolDescription(tool))
                     .put("input_schema", buildJsonSchemaObject(tool))
             )
         }
         return arr
+    }
+
+    internal fun formatToolDescription(tool: ToolDefinition): String = buildString {
+        append(tool.description.trim())
+        val notes = mutableListOf<String>()
+        notes.add("Risk: ${tool.riskLevel.label}")
+        if (tool.requiresUserConfirmation || tool.riskLevel.requiresApprovalByDefault) {
+            notes.add("Requires user approval")
+        }
+        if (tool.requiredPermissionIds.isNotEmpty()) {
+            notes.add("Permissions: ${tool.requiredPermissionIds.joinToString(", ")}")
+        }
+        if (!tool.limitationNote.isNullOrBlank()) {
+            notes.add("Limits: ${tool.limitationNote.trim()}")
+        }
+        append(" [")
+        append(notes.joinToString(" | "))
+        append("]")
     }
 
     private fun buildJsonSchemaObject(tool: ToolDefinition): JSONObject {

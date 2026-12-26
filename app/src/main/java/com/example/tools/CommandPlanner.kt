@@ -384,17 +384,35 @@ class CommandPlanner(
             )
         }
 
-        val whatsappMatch = Regex(
-            """\b(?:compose|draft|send|message)\s+(?:a\s+)?whatsapp(?:\s+message)?(?:\s+to\s+([+\d][\d\s\-()]{2,}|[^:,\-]+))?(?:\s*[:\-]\s*|\s+saying\s+)?(.*)$""",
+        val whatsappWithBody = Regex(
+            """\b(compose|draft|send|message)\s+(?:a\s+)?whatsapp(?:\s+message)?\s+to\s+([+\d][\d\s\-()]{2,}|.+?)(?:\s+saying\s+|\s*[:\-]\s*)(.+)$""",
             RegexOption.IGNORE_CASE
         ).find(command)
+        val whatsappTargetOnly = if (whatsappWithBody == null) {
+            Regex(
+                """\b(compose|draft|send|message)\s+(?:a\s+)?whatsapp(?:\s+message)?(?:\s+to\s+([+\d][\d\s\-()]{2,}|[^:,\-]+))?$""",
+                RegexOption.IGNORE_CASE
+            ).find(command)
+        } else null
+        val whatsappMatch = whatsappWithBody ?: whatsappTargetOnly
         if (whatsappMatch != null && lower.contains("whatsapp")) {
-            val target = whatsappMatch.groupValues[1].trim()
-            val body = whatsappMatch.groupValues[2].trim()
-            val args = linkedMapOf("action" to "compose_whatsapp")
-            if (target.isNotEmpty()) args["target"] = target
-            if (body.isNotEmpty()) args["body"] = body
-            proposals.add(ToolCallProposal(nextId(), DeviceActionsTool.TOOL_ID, args))
+            val verb = whatsappMatch.groupValues[1].trim().lowercase()
+            val target = whatsappMatch.groupValues[2].trim()
+            val body = if (whatsappWithBody != null) whatsappWithBody.groupValues[3].trim() else ""
+            if (verb == "send" && target.isNotEmpty() && body.isNotEmpty()) {
+                val args = linkedMapOf(
+                    "action" to "send_message",
+                    "target_app" to "WhatsApp",
+                    "contact" to target,
+                    "body" to body
+                )
+                proposals.add(ToolCallProposal(nextId(), com.example.automation.CrossAppWorkflowTool.TOOL_ID, args))
+            } else {
+                val args = linkedMapOf("action" to "compose_whatsapp")
+                if (target.isNotEmpty()) args["target"] = target
+                if (body.isNotEmpty()) args["body"] = body
+                proposals.add(ToolCallProposal(nextId(), DeviceActionsTool.TOOL_ID, args))
+            }
         }
 
         val smsMatch = Regex("""\b(?:compose|draft|send)\s+(?:an?\s+)?(?:sms|text)\s+(?:to\s+)?([+\d][\d\s\-()]{2,})""", RegexOption.IGNORE_CASE).find(command)

@@ -168,7 +168,7 @@ class NovaAppContainer(context: Context) {
         hasSafGrantProvider = { safGrantRepository.hasValidGrant() }
     )
     val deviceCapabilityManager: DeviceCapabilityManager =
-        DeviceCapabilityManager(shizukuManager, permissionRepository)
+        DeviceCapabilityManager(shizukuManager, permissionRepository, uiAutomationBridge)
     val appResolver: AppResolver = AppResolver(appContext)
     val toolHealthRepository: ToolHealthRepository = RoomToolHealthRepository(database.toolHealthDao())
     val toolHealthMonitor: ToolCapabilityHealthMonitor = ToolCapabilityHealthMonitor(toolHealthRepository)

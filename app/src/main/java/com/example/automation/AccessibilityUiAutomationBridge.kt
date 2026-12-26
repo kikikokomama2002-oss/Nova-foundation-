@@ -204,7 +204,7 @@ class AccessibilityUiAutomationBridge(
                 summary = report.summary,
                 data = report.toEvidenceMap() + mapOf("action" to action),
                 errorType = if (report.passed) null else if (!status.isUiAutomationAvailable) {
-                    if (status.isServiceRegistered) ToolErrorType.PERMISSION_DENIED else ToolErrorType.UNSUPPORTED_OPERATION
+                    errorTypeForUnavailable(status)
                 } else {
                     ToolErrorType.EXECUTION_FAILED
                 },
@@ -336,10 +336,16 @@ class AccessibilityUiAutomationBridge(
             ExecutionMethod.REQUIRES_USER_INTERACTION_KEY to "true",
             ExecutionMethod.VERIFIED_KEY to "false"
         ),
-        errorType = if (status.isServiceRegistered) ToolErrorType.PERMISSION_DENIED else ToolErrorType.UNSUPPORTED_OPERATION,
+        errorType = errorTypeForUnavailable(status),
         errorMessage = status.detailMessage,
         requiresUserAction = true
     )
+
+    private fun errorTypeForUnavailable(status: AccessibilityServiceStatus): ToolErrorType = when {
+        !status.isServiceRegistered -> ToolErrorType.UNSUPPORTED_OPERATION
+        status.isPermissionEnabled && !status.isServiceConnected -> ToolErrorType.EXECUTION_FAILED
+        else -> ToolErrorType.PERMISSION_DENIED
+    }
 
     private fun invalidArgs(msg: String): ToolResult = ToolResult(
         toolId = UiAutomationTool.TOOL_ID,

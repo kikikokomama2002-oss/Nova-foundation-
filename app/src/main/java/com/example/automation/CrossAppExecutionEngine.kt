@@ -52,6 +52,13 @@ class CrossAppExecutionEngine(
         isCancelled: () -> Boolean = { false }
     ): AccessibilitySelfTestReport = uiAutomationBridge.runSettingsBatterySelfTest(isCancelled = isCancelled)
 
+    fun accessibilityUnavailableErrorType(): com.example.domain.model.ToolErrorType = when {
+        !uiAutomationBridge.isServiceDeclared -> com.example.domain.model.ToolErrorType.UNSUPPORTED_OPERATION
+        uiAutomationBridge.isEnabledInSettings && !uiAutomationBridge.isServiceConnected ->
+            com.example.domain.model.ToolErrorType.EXECUTION_FAILED
+        else -> com.example.domain.model.ToolErrorType.PERMISSION_DENIED
+    }
+
     suspend fun execute(
         request: CrossAppRequest,
         isCancelled: () -> Boolean = { false }
@@ -186,9 +193,11 @@ class CrossAppExecutionEngine(
                 if (result.success) {
                     return result.copy(strategyAttempts = attempts + result.strategyAttempts)
                 }
-                // Stop immediately on ambiguous target or validation errors instead of blindly guessing
+                // Stop immediately on ambiguous target, confirmation gates, or uncertain send outcomes (never retry).
                 if (result.manualInterventionReason == ManualInterventionReason.AMBIGUOUS_TARGET ||
-                    result.manualInterventionReason == ManualInterventionReason.SENSITIVE_CONFIRMATION
+                    result.manualInterventionReason == ManualInterventionReason.SENSITIVE_CONFIRMATION ||
+                    result.metadata["do_not_retry"] == "true" ||
+                    result.metadata["whatsapp_send_state"] == WhatsAppSendState.SEND_OUTCOME_UNCERTAIN.name
                 ) {
                     return result.copy(strategyAttempts = attempts + result.strategyAttempts)
                 }

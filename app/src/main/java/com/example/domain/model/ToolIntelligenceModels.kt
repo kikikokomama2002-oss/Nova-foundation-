@@ -41,6 +41,8 @@ data class ToolSelectionRecommendation(
 
 enum class ToolOutcomeCategory(val label: String) {
     VERIFIED_SUCCESS("Verified Success"),
+    UNVERIFIED_OR_HANDOFF("Unverified / Handoff"),
+    REQUIRES_USER_INTERACTION("Requires User Interaction"),
     REQUIRES_CONFIRMATION("Awaiting Confirmation"),
     MISSING_PERMISSION("Missing Permission"),
     TRANSIENT_FAILURE("Transient Failure"),

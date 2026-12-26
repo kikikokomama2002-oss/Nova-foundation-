@@ -88,7 +88,8 @@ data class ToolExecutionContext(
     val stepIndex: Int = 0,
     val source: String = "USER",
     val userConfirmed: Boolean = false,
-    val privacyRedactLogs: Boolean = true
+    val privacyRedactLogs: Boolean = true,
+    val approvedActionFingerprint: String? = null
 )
 
 data class ToolExecutionRequest(

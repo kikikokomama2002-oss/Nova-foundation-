@@ -78,6 +78,7 @@ fun AgentRunCard(
         AgentTaskState.COMPLETED -> StatusTone.SUCCESS
         AgentTaskState.PARTIALLY_COMPLETED,
         AgentTaskState.WAITING_FOR_APPROVAL,
+        AgentTaskState.WAITING_FOR_USER_INTERACTION,
         AgentTaskState.PAUSED -> StatusTone.WARNING
         AgentTaskState.FAILED -> StatusTone.ERROR
         AgentTaskState.CANCELLED -> StatusTone.NEUTRAL
@@ -363,7 +364,7 @@ fun AgentRunCard(
                             Text("Pause")
                         }
                     }
-                    if (!isActive && (run.state == AgentTaskState.PAUSED || run.state == AgentTaskState.PLAN_READY)) {
+                    if (!isActive && (run.state == AgentTaskState.PAUSED || run.state == AgentTaskState.PLAN_READY || run.state == AgentTaskState.WAITING_FOR_USER_INTERACTION)) {
                         Button(
                             onClick = if (budgetHit) onExtendBudget else onResume,
                             modifier = Modifier

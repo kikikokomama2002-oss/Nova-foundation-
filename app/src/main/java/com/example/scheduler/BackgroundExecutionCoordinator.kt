@@ -112,6 +112,7 @@ class BackgroundExecutionCoordinator(
 
             when (run.state) {
                 AgentTaskState.WAITING_FOR_APPROVAL,
+                AgentTaskState.WAITING_FOR_USER_INTERACTION,
                 AgentTaskState.PLAN_READY,
                 AgentTaskState.PAUSED -> {
                     val approvalReason = run.stopReason

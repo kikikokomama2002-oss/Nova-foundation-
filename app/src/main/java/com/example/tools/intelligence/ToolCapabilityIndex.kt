@@ -145,13 +145,23 @@ object ToolCapabilityIndex {
         ),
         "ui_automation" to ToolCapabilityMetadata(
             toolId = "ui_automation",
-            capabilityTags = setOf("accessibility", "ui_automation", "compliant_alt"),
-            preconditions = listOf("Disabled in Creator Program-compliant build (status check only)"),
-            sideEffectsSummary = "No accessibility service attached; reports policy & safe intent guidance.",
-            outputSchemaSummary = "status, fallback guidance",
+            capabilityTags = setOf("accessibility", "ui_automation", "click", "tap", "type", "scroll", "inspect", "screen", "touch"),
+            preconditions = listOf("NovaAccessibilityService must be registered in the APK, enabled in Android Accessibility Settings, and connected"),
+            sideEffectsSummary = "Safe navigation/inspection runs automatically; consequential UI actions (send, delete, purchase, submit, call, coordinate taps) require explicit action-bound user approval.",
+            outputSchemaSummary = "action, final_state, reached_stage, used_coordinate_fallback, ui_transitions, service_connected, verified",
             supportsDryRunOrInspection = true,
-            fallbackToolIds = listOf("system_settings", "app_control"),
-            expectedLatencyMs = 80L
+            fallbackToolIds = listOf("cross_app_workflow", "system_settings", "app_control"),
+            expectedLatencyMs = 800L
+        ),
+        "cross_app_workflow" to ToolCapabilityMetadata(
+            toolId = "cross_app_workflow",
+            capabilityTags = setOf("cross_app", "note", "share", "message", "whatsapp", "send_message", "email", "automation"),
+            preconditions = listOf("Target app installed; verified send/save completion requires connected NovaAccessibilityService and explicit user approval for Send"),
+            sideEffectsSummary = "Prepares direct app handoffs bypassing Share Sheets; send_message requires explicit action-bound approval before tapping Send once.",
+            outputSchemaSummary = "workflow_stage, strategy_selected, chooser_bypassed, manual_intervention_required, whatsapp_send_state, verified",
+            supportsDryRunOrInspection = true,
+            fallbackToolIds = listOf("ui_automation", "device_actions"),
+            expectedLatencyMs = 1500L
         ),
         "shizuku_status" to ToolCapabilityMetadata(
             toolId = "shizuku_status",

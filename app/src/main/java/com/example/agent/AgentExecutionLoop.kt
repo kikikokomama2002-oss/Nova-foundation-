@@ -48,6 +48,7 @@ class AgentExecutionLoop(
         if (run.state.isTerminal) return run
 
         val startTime = clockFn()
+        val baseElapsedMs = run.budgetUsage.elapsedMs
         var usage = run.budgetUsage
 
         while (true) {
@@ -58,10 +59,20 @@ class AgentExecutionLoop(
                 return transitionRun(run, AgentTaskState.PAUSED, stopReason = "Paused by user.")
             }
 
-            usage = usage.copy(elapsedMs = run.budgetUsage.elapsedMs + (clockFn() - startTime).coerceAtLeast(0L))
+            usage = usage.copy(elapsedMs = baseElapsedMs + (clockFn() - startTime).coerceAtLeast(0L))
             run = run.copy(budgetUsage = usage)
 
             val steps = agentRepository.getSteps(runId).sortedBy { it.orderIndex }
+
+            // Pick the next step whose dependencies are all COMPLETED.
+            val completedIds = steps.filter { it.status == AgentStepStatus.COMPLETED }.map { it.stepId }.toSet()
+            val pendingSteps = steps.filter { !it.status.isTerminal }
+
+            // Always finalize completed runs before enforcing next-iteration budget limits.
+            if (pendingSteps.isEmpty()) {
+                return finalizeAndVerify(run.copy(budgetUsage = usage), steps)
+            }
+
             val budgetCheck = AgentBudgetManager.checkBeforeIteration(run.budgetLimits, usage, steps.size)
             if (budgetCheck is BudgetCheckResult.Exhausted) {
                 recordEvent(runId, "BUDGET_EXHAUSTED", budgetCheck.reason, budgetCheck.limitName)
@@ -71,14 +82,6 @@ class AgentExecutionLoop(
                     AgentTaskState.PAUSED,
                     stopReason = budgetCheck.reason
                 )
-            }
-
-            // Pick the next step whose dependencies are all COMPLETED.
-            val completedIds = steps.filter { it.status == AgentStepStatus.COMPLETED }.map { it.stepId }.toSet()
-            val pendingSteps = steps.filter { !it.status.isTerminal }
-
-            if (pendingSteps.isEmpty()) {
-                return finalizeAndVerify(run.copy(budgetUsage = usage), steps)
             }
 
             // Do not auto-rerun steps flagged UNCERTAIN_AFTER_RESTART without explicit user review.
@@ -146,20 +149,26 @@ class AgentExecutionLoop(
 
             val completedSteps = steps.filter { it.status == AgentStepStatus.COMPLETED }
             val resolvedArgs = resolveArgumentTemplates(readyStep.arguments, completedSteps)
+            val approvedFingerprint = readyStep.resultEvidence[APPROVED_FINGERPRINT_KEY]
+            val resolvedFingerprint = toolExecutionEngine.canonicalApprovalFingerprint(readyStep.toolId, resolvedArgs)
+            val hasValidFingerprintApproval = readyStep.approvalStatus == AgentApprovalStatus.APPROVED &&
+                approvedFingerprint != null &&
+                approvedFingerprint == resolvedFingerprint
             val result = try {
                 toolExecutionEngine.execute(
                     ToolExecutionRequest(
                         toolId = readyStep.toolId,
                         parameters = resolvedArgs,
                         requestedByConversationId = run.sourceConversationId,
-                        userConfirmed = readyStep.approvalStatus == AgentApprovalStatus.APPROVED,
+                        userConfirmed = hasValidFingerprintApproval,
                         context = ToolExecutionContext(
                             conversationId = run.sourceConversationId,
                             taskId = runId,
                             stepIndex = readyStep.orderIndex,
                             source = "AGENT_ORCHESTRATOR",
-                            userConfirmed = readyStep.approvalStatus == AgentApprovalStatus.APPROVED,
-                            privacyRedactLogs = privacyRedactLogs
+                            userConfirmed = hasValidFingerprintApproval,
+                            privacyRedactLogs = privacyRedactLogs,
+                            approvedActionFingerprint = approvedFingerprint
                         )
                     )
                 )
@@ -357,10 +366,12 @@ class AgentExecutionLoop(
     private suspend fun finalizeAndVerify(run: AgentRun, steps: List<AgentPlanStep>): AgentRun {
         val verifying = transitionRun(run, AgentTaskState.VERIFYING) ?: run
         val verification = AgentResultVerifier.verify(verifying, steps)
+        val hasNonTerminalSteps = steps.any { !it.status.isTerminal }
         val terminalState = when (verification.status) {
-            AgentVerificationStatus.VERIFIED_SUCCESS,
-            AgentVerificationStatus.COMPLETED_UNVERIFIED,
-            AgentVerificationStatus.WAITING_FOR_USER_INTERACTION -> AgentTaskState.COMPLETED
+            AgentVerificationStatus.VERIFIED_SUCCESS ->
+                if (hasNonTerminalSteps) AgentTaskState.PARTIALLY_COMPLETED else AgentTaskState.COMPLETED
+            AgentVerificationStatus.WAITING_FOR_USER_INTERACTION -> AgentTaskState.WAITING_FOR_USER_INTERACTION
+            AgentVerificationStatus.COMPLETED_UNVERIFIED -> AgentTaskState.PARTIALLY_COMPLETED
             AgentVerificationStatus.PARTIAL -> AgentTaskState.PARTIALLY_COMPLETED
             AgentVerificationStatus.FAILED,
             AgentVerificationStatus.UNSUPPORTED -> AgentTaskState.FAILED
@@ -449,6 +460,8 @@ class AgentExecutionLoop(
     }
 
     companion object {
+        const val APPROVED_FINGERPRINT_KEY = "_approved_fingerprint"
+
         private val INTENT_HANDOFF_TOOL_IDS = setOf(
             "device_actions",
             "app_control",
@@ -550,6 +563,10 @@ class AgentExecutionLoop(
 
             if (requiresInteraction == "true") {
                 return AgentVerificationStatus.WAITING_FOR_USER_INTERACTION
+            }
+            val messageSentFlag = result.output[com.example.domain.model.ExecutionMethod.MESSAGE_SENT_KEY]?.lowercase()
+            if (messageSentFlag == "false") {
+                return AgentVerificationStatus.COMPLETED_UNVERIFIED
             }
             if (verifiedFlag == "true") return AgentVerificationStatus.VERIFIED_SUCCESS
             if (verifiedFlag == "false") return AgentVerificationStatus.COMPLETED_UNVERIFIED

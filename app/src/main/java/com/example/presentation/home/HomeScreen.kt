@@ -658,6 +658,7 @@ private fun CurrentTaskCard(
                     label = agent.state.label,
                     tone = when (agent.state) {
                         com.example.domain.model.AgentTaskState.WAITING_FOR_APPROVAL,
+                        com.example.domain.model.AgentTaskState.WAITING_FOR_USER_INTERACTION,
                         com.example.domain.model.AgentTaskState.PAUSED -> StatusTone.WARNING
                         else -> StatusTone.ACCENT
                     },

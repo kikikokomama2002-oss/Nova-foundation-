@@ -3,6 +3,7 @@ package com.example.tools
 import com.example.domain.ai.ToolExecutorRegistry
 import com.example.domain.model.ActivityLog
 import com.example.domain.model.ActivityStatus
+import com.example.domain.model.ExecutionMethod
 import com.example.domain.model.ToolDefinition
 import com.example.domain.model.ToolErrorType
 import com.example.domain.model.ToolExecutionContext
@@ -22,6 +23,7 @@ import com.example.security.SecretRedactor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import java.security.MessageDigest
 import java.util.UUID
 
 class DefaultToolValidator : ToolValidator {
@@ -111,10 +113,21 @@ class DefaultToolDispatcher : ToolDispatcher {
             }
             val duration = System.currentTimeMillis() - started
             if (result.success) {
+                val enriched = LinkedHashMap<String, String>(
+                    result.data.mapValues { (_, v) -> SecretRedactor.redact(v) }
+                )
+                if (result.requiresUserAction) {
+                    if (!enriched.containsKey(ExecutionMethod.REQUIRES_USER_INTERACTION_KEY)) {
+                        enriched[ExecutionMethod.REQUIRES_USER_INTERACTION_KEY] = "true"
+                    }
+                    if (!enriched.containsKey(ExecutionMethod.VERIFIED_KEY)) {
+                        enriched[ExecutionMethod.VERIFIED_KEY] = "false"
+                    }
+                }
+                enriched["_duration_ms"] = duration.toString()
                 ToolExecutionResult.Succeeded(
                     summary = SecretRedactor.redact(result.summary),
-                    output = result.data.mapValues { (_, v) -> SecretRedactor.redact(v) } +
-                        mapOf("_duration_ms" to duration.toString())
+                    output = enriched
                 )
             } else {
                 when (result.errorType) {
@@ -178,8 +191,52 @@ class ToolExecutionEngine(
 
     override fun findTool(toolId: String): ToolDefinition? = handlerMap[toolId]?.definition
 
+    /**
+     * Computes the canonical approval fingerprint after applying the tool validator's
+     * trimming and default parameter values, so approval stored from raw step args
+     * matches the validated args checked during execution.
+     */
+    fun canonicalApprovalFingerprint(toolId: String, parameters: Map<String, String>): String {
+        val cleanId = toolId.trim()
+        val def = findTool(cleanId) ?: return approvalFingerprint(cleanId, parameters)
+        val canonicalParams = when (val v = validator.validate(def, parameters)) {
+            is ToolValidationResult.Valid -> v.sanitizedParameters
+            is ToolValidationResult.Invalid -> parameters
+        }
+        return approvalFingerprint(cleanId, canonicalParams)
+    }
+
     fun requiresApproval(toolId: String, parameters: Map<String, String>): Boolean {
         val def = findTool(toolId) ?: return true
+        if (toolId == UiAutomationTool.TOOL_ID) {
+            val action = parameters["action"]?.trim()?.lowercase().orEmpty().ifBlank { "inspect" }
+            if (action == "status") return false
+            if (def.riskLevel == ToolRiskLevel.CRITICAL) return true
+            if (action in SAFE_UI_AUTOMATION_ACTIONS) return false
+            if (action == "tap_coordinates") return true
+            if (action in CONSEQUENTIAL_CHECK_UI_ACTIONS) {
+                val combined = buildString {
+                    listOf("exact_text", "contains_text", "content_description", "hint_text", "resource_id", "text", "context")
+                        .forEach { key -> parameters[key]?.let { append(it).append(' ') } }
+                }.lowercase()
+                return containsConsequentialKeyword(combined)
+            }
+            return true
+        }
+        if (toolId == com.example.automation.CrossAppWorkflowTool.TOOL_ID) {
+            val action = parameters["action"]?.trim()?.lowercase().orEmpty()
+            if (action == "send_message") return true
+            if (action == "execute_strategy") {
+                val cap = parameters["capability"]?.trim()?.uppercase().orEmpty()
+                if (cap == "SEND_MESSAGE" || cap == "SEND_EMAIL") return true
+            }
+            val stepsJson = parameters["automation_steps_json"]?.lowercase().orEmpty()
+            if (stepsJson.isNotBlank() &&
+                (stepsJson.contains("tap_coordinates") || containsConsequentialKeyword(stepsJson))
+            ) {
+                return true
+            }
+        }
         if (def.requiresUserConfirmation || def.riskLevel.requiresApprovalByDefault) return true
         if (toolId == SafFileManagementTool.TOOL_ID) {
             val action = parameters["action"]?.trim()?.lowercase().orEmpty()
@@ -243,11 +300,18 @@ class ToolExecutionEngine(
 
         val needsApproval = requiresApproval(cleanId, validated)
         val isConfirmed = request.userConfirmed || request.context.userConfirmed
-        if (needsApproval && !isConfirmed && def.id != UiAutomationTool.TOOL_ID) {
-            val reason = "${def.name} (${def.riskLevel.label}) requires your explicit confirmation before running."
+        val expectedFingerprint = approvalFingerprint(cleanId, validated)
+        val approvedFingerprint = request.context.approvedActionFingerprint
+        val fingerprintMismatch = approvedFingerprint != null && approvedFingerprint != expectedFingerprint
+        if (needsApproval && (!isConfirmed || fingerprintMismatch)) {
+            val reason = if (fingerprintMismatch) {
+                "${def.name} arguments or action changed after approval. Explicit re-confirmation is required."
+            } else {
+                "${def.name} (${def.riskLevel.label}) requires your explicit confirmation before running."
+            }
             logEvent(
-                action = "Approval Required",
-                description = "${def.name} awaiting user confirmation.",
+                action = if (fingerprintMismatch) "Approval Fingerprint Mismatch" else "Approval Required",
+                description = reason,
                 status = ActivityStatus.INFO,
                 taskId = request.context.taskId
             )
@@ -366,8 +430,55 @@ class ToolExecutionEngine(
             "copy",
             "delete"
         )
+        private val SAFE_UI_AUTOMATION_ACTIONS = setOf(
+            "status",
+            "inspect",
+            "scroll_forward",
+            "scroll_backward",
+            "back",
+            "home",
+            "recents",
+            "test_settings_battery"
+        )
+        private val CONSEQUENTIAL_CHECK_UI_ACTIONS = setOf(
+            "click",
+            "set_text",
+            "focus",
+            "ime_enter"
+        )
+        private val CONSEQUENTIAL_KEYWORD_REGEX = Regex(
+            """\b(send|delete|remove|buy|purchase|pay|submit|confirm|call|dial|uninstall|reset|clear|block|sign[\s_]*out|log[\s_]*out|transfer|order|post|publish|reply|forward|approve|allow|grant|erase|wipe|cancel\s+subscription)\b""",
+            RegexOption.IGNORE_CASE
+        )
         private val FORBIDDEN_TOOL_IDS = setOf(
             "shell", "exec", "exec_shell", "exec_shell_cmd", "sh", "bash", "adb", "eval", "kotlin_eval", "js_eval"
         )
+
+        internal fun containsConsequentialKeyword(text: String): Boolean =
+            text.isNotBlank() && CONSEQUENTIAL_KEYWORD_REGEX.containsMatchIn(text)
+
+        /**
+         * Canonical SHA-256 fingerprint binding an explicit user approval to one exact
+         * tool ID and parameter map so approval cannot be reused for mutated arguments.
+         */
+        fun approvalFingerprint(toolId: String, parameters: Map<String, String>): String {
+            val canonical = buildString {
+                val id = toolId.trim()
+                append(id.length).append(':').append(id).append('|')
+                parameters.entries
+                    .sortedBy { it.key }
+                    .forEach { (k, v) ->
+                        val tk = k.trim()
+                        val tv = v.trim()
+                        append(tk.length).append(':').append(tk)
+                        append('=')
+                        append(tv.length).append(':').append(tv)
+                        append('|')
+                    }
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(canonical.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
     }
 }

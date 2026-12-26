@@ -82,9 +82,18 @@ object AgentStateManager {
         AgentTaskState.VERIFYING to setOf(
             AgentTaskState.COMPLETED,
             AgentTaskState.PARTIALLY_COMPLETED,
+            AgentTaskState.WAITING_FOR_USER_INTERACTION,
             AgentTaskState.FAILED,
             AgentTaskState.PAUSED,
             AgentTaskState.CANCELLED
+        ),
+        AgentTaskState.WAITING_FOR_USER_INTERACTION to setOf(
+            AgentTaskState.RUNNING,
+            AgentTaskState.PAUSED,
+            AgentTaskState.WAITING_FOR_APPROVAL,
+            AgentTaskState.VERIFYING,
+            AgentTaskState.CANCELLED,
+            AgentTaskState.FAILED
         ),
         AgentTaskState.PAUSED to setOf(
             AgentTaskState.PLANNING,

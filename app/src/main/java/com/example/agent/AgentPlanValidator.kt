@@ -84,9 +84,13 @@ class AgentPlanValidator(
                 def.riskLevel == ToolRiskLevel.HIGH ||
                 def.riskLevel == ToolRiskLevel.CRITICAL
 
+            val expectedFingerprint = toolExecutionEngine.canonicalApprovalFingerprint(def.id, sanitizedArgs)
+            val hasValidApprovalFingerprint =
+                step.resultEvidence[AgentExecutionLoop.APPROVED_FINGERPRINT_KEY] == expectedFingerprint
+
             val normalizedApproval = when {
                 step.status == AgentStepStatus.COMPLETED -> step.approvalStatus
-                step.approvalStatus == AgentApprovalStatus.APPROVED -> AgentApprovalStatus.APPROVED
+                step.approvalStatus == AgentApprovalStatus.APPROVED && hasValidApprovalFingerprint -> AgentApprovalStatus.APPROVED
                 authoritativeApprovalRequired -> AgentApprovalStatus.PENDING
                 else -> AgentApprovalStatus.NOT_REQUIRED
             }

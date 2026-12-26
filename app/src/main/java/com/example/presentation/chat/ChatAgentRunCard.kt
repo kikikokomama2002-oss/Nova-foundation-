@@ -54,6 +54,7 @@ fun ChatAgentRunCard(
         AgentTaskState.COMPLETED -> StatusTone.SUCCESS
         AgentTaskState.PARTIALLY_COMPLETED,
         AgentTaskState.WAITING_FOR_APPROVAL,
+        AgentTaskState.WAITING_FOR_USER_INTERACTION,
         AgentTaskState.PAUSED -> StatusTone.WARNING
         AgentTaskState.FAILED -> StatusTone.ERROR
         AgentTaskState.CANCELLED -> StatusTone.NEUTRAL
@@ -69,7 +70,8 @@ fun ChatAgentRunCard(
             .fillMaxWidth()
             .testTag("chat_agent_run_card"),
         borderColor = when (run.state) {
-            AgentTaskState.WAITING_FOR_APPROVAL -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)
+            AgentTaskState.WAITING_FOR_APPROVAL,
+            AgentTaskState.WAITING_FOR_USER_INTERACTION -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)
             AgentTaskState.FAILED -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
             else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
         }
@@ -195,7 +197,7 @@ fun ChatAgentRunCard(
                     ) {
                         Text("Pause")
                     }
-                } else if (run.state == AgentTaskState.PAUSED) {
+                } else if (run.state == AgentTaskState.PAUSED || run.state == AgentTaskState.WAITING_FOR_USER_INTERACTION) {
                     Button(
                         onClick = onResume,
                         modifier = Modifier

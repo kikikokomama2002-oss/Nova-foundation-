@@ -594,7 +594,8 @@ class DirectShareTargetAdapter(
  */
 class MessagingIntegrationAdapter(
     private val contactResolver: ContactResolver,
-    private val intentLauncher: (Context, Intent) -> Result<Unit> = ::defaultIntentLauncher
+    private val intentLauncher: (Context, Intent) -> Result<Unit> = ::defaultIntentLauncher,
+    private val whatsAppSendWorkflow: WhatsAppSendWorkflow = WhatsAppSendWorkflow(intentLauncher = intentLauncher)
 ) : AppIntegrationAdapter {
 
     override val id: String = "generic_messaging_adapter"
@@ -670,11 +671,28 @@ class MessagingIntegrationAdapter(
             }
         }
 
+        val targetAppLower = request.targetAppQuery?.trim()?.lowercase().orEmpty()
+        val targetPkgLower = request.targetPackage?.trim()?.lowercase().orEmpty()
+        val isWhatsApp = targetAppLower.contains("whatsapp") || targetPkgLower.contains("whatsapp")
+        val isExplicitSms = targetAppLower.isEmpty() && targetPkgLower.isEmpty() ||
+            targetAppLower in setOf("sms", "text", "messages", "messaging", "mms", "google messages", "samsung messages") ||
+            targetAppLower.contains("sms") ||
+            targetPkgLower.contains("mms") ||
+            targetPkgLower.contains("messaging") ||
+            targetPkgLower.contains("sms")
+
         val actionKey = when {
             isEmail -> "compose_email"
-            request.targetAppQuery?.contains("whatsapp", true) == true ||
-                request.targetPackage?.contains("whatsapp", true) == true -> "compose_whatsapp"
-            else -> "compose_sms"
+            isWhatsApp -> "compose_whatsapp"
+            isExplicitSms -> "compose_sms"
+            else -> {
+                val label = request.targetAppQuery ?: request.targetPackage ?: "requested app"
+                return blockedResult(
+                    reason = ManualInterventionReason.UNSUPPORTED_APP_FLOW,
+                    summary = "No direct messaging adapter is available for \"$label\". Refusing to fall back to SMS.",
+                    remaining = "Open $label directly or specify SMS/Email/WhatsApp."
+                )
+            }
         }
 
         val built = DeviceActionIntentBuilder.build(
@@ -700,6 +718,23 @@ class MessagingIntegrationAdapter(
         val chooserBypassed = explicitComp != null
         if (explicitComp != null) {
             intent.component = explicitComp
+        }
+
+        if (isWhatsApp && (request.extras["explicit_send_requested"] == "true" || request.extras["user_approved_send"] == "true")) {
+            return whatsAppSendWorkflow.execute(
+                context = context,
+                targetAppName = request.targetAppQuery ?: "WhatsApp",
+                targetPackage = request.targetPackage ?: explicitComp?.packageName ?: intent.`package`,
+                recipientDisplayName = rawTarget.takeIf { it.isNotEmpty() && !it.all { c -> c.isDigit() || c == '+' || c == ' ' || c == '-' } },
+                recipientAddress = resolvedAddress,
+                messageBody = body,
+                targetResolved = targetResolved,
+                userApprovedForSend = request.extras["user_approved_send"] == "true",
+                uiDriver = uiDriver,
+                intent = intent,
+                explicitComponent = explicitComp,
+                resolutionNote = resolutionNote
+            )
         }
 
         val launch = intentLauncher(context, intent)

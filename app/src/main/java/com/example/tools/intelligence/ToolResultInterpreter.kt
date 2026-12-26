@@ -14,15 +14,34 @@ object ToolResultInterpreter {
 
     fun interpret(toolId: String, result: ToolExecutionResult): InterpretedToolOutcome {
         return when (result) {
-            is ToolExecutionResult.Succeeded -> InterpretedToolOutcome(
-                toolId = toolId,
-                category = ToolOutcomeCategory.VERIFIED_SUCCESS,
-                shouldRetry = false,
-                shouldTriggerFallback = false,
-                suggestedNextStep = null,
-                redactedSummary = SecretRedactor.redact(result.summary),
-                countsTowardHealthFailure = false
-            )
+            is ToolExecutionResult.Succeeded -> {
+                val verifiedFlag = result.output[com.example.domain.model.ExecutionMethod.VERIFIED_KEY]?.lowercase()
+                val requiresInteraction = result.output[com.example.domain.model.ExecutionMethod.REQUIRES_USER_INTERACTION_KEY]?.lowercase() == "true"
+                val hasRemainingAction = !result.output[com.example.domain.model.ExecutionMethod.REMAINING_ACTION_KEY].isNullOrBlank()
+                val messageNotSent = result.output[com.example.domain.model.ExecutionMethod.MESSAGE_SENT_KEY]?.lowercase() == "false"
+                val category = when {
+                    requiresInteraction || hasRemainingAction -> ToolOutcomeCategory.REQUIRES_USER_INTERACTION
+                    verifiedFlag == "false" || messageNotSent -> ToolOutcomeCategory.UNVERIFIED_OR_HANDOFF
+                    else -> ToolOutcomeCategory.VERIFIED_SUCCESS
+                }
+                val nextStep = when (category) {
+                    ToolOutcomeCategory.REQUIRES_USER_INTERACTION ->
+                        result.output[com.example.domain.model.ExecutionMethod.REMAINING_ACTION_KEY]
+                            ?: "User confirmation or action required in the target app."
+                    ToolOutcomeCategory.UNVERIFIED_OR_HANDOFF ->
+                        "Action handed off or completed without independent verification."
+                    else -> null
+                }
+                InterpretedToolOutcome(
+                    toolId = toolId,
+                    category = category,
+                    shouldRetry = false,
+                    shouldTriggerFallback = false,
+                    suggestedNextStep = nextStep,
+                    redactedSummary = SecretRedactor.redact(result.summary),
+                    countsTowardHealthFailure = false
+                )
+            }
 
             is ToolExecutionResult.NeedsConfirmation -> InterpretedToolOutcome(
                 toolId = toolId,

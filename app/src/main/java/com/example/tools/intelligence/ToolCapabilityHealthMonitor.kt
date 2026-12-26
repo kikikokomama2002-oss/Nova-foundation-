@@ -70,7 +70,10 @@ class ToolCapabilityHealthMonitor(
                 updated
             }
 
-            // Do not degrade tool reliability because user cancelled, denied permission, or confirmation was requested.
+            // Do not degrade tool reliability because user cancelled, denied permission, confirmation was requested,
+            // or the action handed off / awaits user interaction.
+            ToolOutcomeCategory.UNVERIFIED_OR_HANDOFF,
+            ToolOutcomeCategory.REQUIRES_USER_INTERACTION,
             ToolOutcomeCategory.REQUIRES_CONFIRMATION,
             ToolOutcomeCategory.MISSING_PERMISSION,
             ToolOutcomeCategory.UNSUPPORTED_OR_RESTRICTED,

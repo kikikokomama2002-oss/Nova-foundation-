@@ -6,6 +6,7 @@ enum class AgentTaskState(val label: String) {
     PLAN_READY("Plan Ready"),
     VALIDATING("Validating"),
     WAITING_FOR_APPROVAL("Awaiting Approval"),
+    WAITING_FOR_USER_INTERACTION("Waiting for User"),
     RUNNING("Running"),
     PAUSED("Paused"),
     RETRYING("Retrying"),

@@ -242,10 +242,13 @@ class AgentOrchestrator(
         if (run.state.isTerminal) return run
         val steps = agentRepository.getSteps(runId)
         val step = steps.find { it.stepId == stepId } ?: return run
+        val fingerprint = toolExecutionEngineRef?.canonicalApprovalFingerprint(step.toolId, step.arguments)
+            ?: ToolExecutionEngine.approvalFingerprint(step.toolId, step.arguments)
         agentRepository.upsertStep(
             step.copy(
                 approvalStatus = AgentApprovalStatus.APPROVED,
                 status = AgentStepStatus.PENDING,
+                resultEvidence = step.resultEvidence + (AgentExecutionLoop.APPROVED_FINGERPRINT_KEY to fingerprint),
                 errorDetail = null
             )
         )

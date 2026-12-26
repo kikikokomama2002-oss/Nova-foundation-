@@ -12,7 +12,8 @@ import com.example.domain.repository.PermissionRepository
  */
 class DeviceCapabilityManager(
     private val shizukuManager: ShizukuManager,
-    private val permissionRepository: PermissionRepository
+    private val permissionRepository: PermissionRepository,
+    private val uiAutomationBridge: com.example.domain.tool.UiAutomationBridge? = null
 ) {
 
     fun evaluateAll(): List<DeviceCapabilitySpec> {
@@ -241,22 +242,42 @@ class DeviceCapabilityManager(
                 requiresApproval = true,
                 verificationMethod = CapabilityVerificationMethod.NONE
             ),
-            DeviceCapabilitySpec(
-                id = "system_accessibility_automation",
-                title = "Cross-App Screen Reading & Clicking",
-                description = "Silent AccessibilityService UI inspection and tapping inside third-party apps (e.g., auto-sending WhatsApp messages).",
-                category = "Unsupported / Restricted",
-                inputSchema = emptyMap(),
-                requiredPermissions = listOf("accessibility"),
-                requiredAccessMode = DeviceAccessMode.STANDARD,
-                supportsEnhancedMode = false,
-                availability = CapabilityAvailability.RESTRICTED_BY_POLICY,
-                availabilityReason = "BIND_ACCESSIBILITY_SERVICE is prohibited in Google Play Creator Program builds.",
-                riskLevel = ToolRiskLevel.CRITICAL,
-                requiresApproval = true,
-                verificationMethod = CapabilityVerificationMethod.NONE,
-                linkedToolId = "ui_automation"
-            ),
+            run {
+                val a11yPerm = perms.entries.find { it.key.id == "accessibility" }?.value
+                val a11yDeclared = uiAutomationBridge?.isServiceDeclared
+                    ?: (a11yPerm != null && a11yPerm.status != PermissionStatus.RESTRICTED_BY_POLICY)
+                val a11yConnected = uiAutomationBridge?.let { it.isServiceDeclared && it.isServiceConnected }
+                    ?: (a11yPerm?.status == PermissionStatus.GRANTED)
+                val a11yEnabled = uiAutomationBridge?.let { it.isServiceDeclared && it.isEnabledInSettings }
+                    ?: (a11yConnected || a11yPerm?.status == PermissionStatus.NOT_CONFIGURED)
+
+                val (a11yAvailability, a11yReason) = when {
+                    !a11yDeclared -> CapabilityAvailability.RESTRICTED_BY_POLICY to
+                        "BIND_ACCESSIBILITY_SERVICE is not declared in this installed APK build."
+                    a11yConnected -> CapabilityAvailability.AVAILABLE to
+                        "NovaAccessibilityService is enabled and live-connected for semantic UI inspection and approval-gated actions."
+                    a11yEnabled -> CapabilityAvailability.UNSUPPORTED to
+                        "Enabled in Android Accessibility Settings, but awaiting live binder connection (not a permission denial). Toggle off/on in Accessibility Settings if it stays disconnected."
+                    else -> CapabilityAvailability.REQUIRES_PERMISSION to
+                        "Registered in this APK. Enable \"NOVA UI Automation\" in Android Settings → Accessibility (on Android 13+ sideloaded APKs, unlock via App Info → ⋮ → Allow restricted settings)."
+                }
+                DeviceCapabilitySpec(
+                    id = "system_accessibility_automation",
+                    title = "Cross-App Screen Reading & Clicking",
+                    description = "AccessibilityService UI inspection, semantic element actions, and approval-gated cross-app completion.",
+                    category = if (a11yDeclared) "Automation" else "Unsupported / Restricted",
+                    inputSchema = if (a11yDeclared) mapOf("action" to "status|inspect|click|set_text|focus|ime_enter|scroll_forward|scroll_backward|back|home|recents|tap_coordinates|test_settings_battery") else emptyMap(),
+                    requiredPermissions = listOf("accessibility"),
+                    requiredAccessMode = DeviceAccessMode.STANDARD,
+                    supportsEnhancedMode = false,
+                    availability = a11yAvailability,
+                    availabilityReason = a11yReason,
+                    riskLevel = if (a11yDeclared) ToolRiskLevel.MODERATE else ToolRiskLevel.CRITICAL,
+                    requiresApproval = true,
+                    verificationMethod = if (a11yDeclared) CapabilityVerificationMethod.SYSTEM_STATE else CapabilityVerificationMethod.NONE,
+                    linkedToolId = "ui_automation"
+                )
+            },
             DeviceCapabilitySpec(
                 id = "third_party_notification_reading",
                 title = "Third-Party Notification Reading",
