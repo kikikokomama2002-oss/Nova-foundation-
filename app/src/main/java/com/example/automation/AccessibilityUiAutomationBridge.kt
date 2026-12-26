@@ -253,7 +253,7 @@ class AccessibilityUiAutomationBridge(
             else -> return invalidArgs("Unsupported ui_automation action \"$action\".")
         }
 
-        val machine = UiAutomationStateMachine(driver)
+        val machine = UiAutomationStateMachine(driver, ownPackageName = context.packageName)
         val report = machine.executeWorkflow(
             steps = listOf(
                 UiAutomationStepSpec(
@@ -267,6 +267,12 @@ class AccessibilityUiAutomationBridge(
             )
         )
         val verified = report.completed && report.finalState == UiAutomationRunState.COMPLETED
+        val methods = report.transitions.mapNotNull { it.executionMethod?.takeIf(String::isNotBlank) }.distinct()
+        val evidenceLabel = if (methods.isNotEmpty()) {
+            "NovaAccessibilityService (${driver.driverLabel}): ${methods.joinToString(", ")}"
+        } else {
+            "NovaAccessibilityService (${driver.driverLabel})"
+        }
         val data = linkedMapOf<String, String>(
             "action" to action,
             "final_state" to report.finalState.name,
@@ -276,12 +282,28 @@ class AccessibilityUiAutomationBridge(
             "service_enabled_in_settings" to status.isPermissionEnabled.toString(),
             "service_connected" to driver.isConnected.toString(),
             "ui_transitions" to report.transitions.joinToString(" -> ") { "${it.state.name}:${it.outcome}" },
-            ExecutionMethod.EVIDENCE_KEY to "NovaAccessibilityService (${driver.driverLabel})",
+            ExecutionMethod.EVIDENCE_KEY to evidenceLabel,
             ExecutionMethod.VERIFIED_KEY to verified.toString(),
             ExecutionMethod.REQUIRES_USER_INTERACTION_KEY to (!verified || report.manualInterventionRequired).toString()
         )
+        if (methods.isNotEmpty()) {
+            data["ui_execution_methods"] = methods.joinToString(", ")
+        }
+        if (report.manualInterventionReason == ManualInterventionReason.PERMISSION_REQUIRED) {
+            data["foreground_permission_prompt"] = "true"
+        }
         report.lastSnapshot?.packageName?.let { data["package_name"] = it }
         report.failureReason?.let { data["error_detail"] = it }
+
+        val mappedErrorType = if (verified) {
+            null
+        } else when (report.manualInterventionReason) {
+            ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED -> errorTypeForUnavailable(getServiceStatus())
+            ManualInterventionReason.PERMISSION_REQUIRED ->
+                if (status.isUiAutomationAvailable) ToolErrorType.EXECUTION_FAILED else ToolErrorType.PERMISSION_DENIED
+            ManualInterventionReason.AMBIGUOUS_TARGET -> ToolErrorType.INVALID_ARGUMENTS
+            else -> ToolErrorType.EXECUTION_FAILED
+        }
 
         return ToolResult(
             toolId = UiAutomationTool.TOOL_ID,
@@ -292,12 +314,7 @@ class AccessibilityUiAutomationBridge(
                 report.failureReason ?: "UI action ${stepAction.label} failed (${report.finalState.label})."
             },
             data = data,
-            errorType = if (verified) null else when (report.manualInterventionReason) {
-                ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED,
-                ManualInterventionReason.PERMISSION_REQUIRED -> ToolErrorType.PERMISSION_DENIED
-                ManualInterventionReason.AMBIGUOUS_TARGET -> ToolErrorType.INVALID_ARGUMENTS
-                else -> ToolErrorType.EXECUTION_FAILED
-            },
+            errorType = mappedErrorType,
             errorMessage = if (verified) null else report.failureReason,
             requiresUserAction = !verified && report.manualInterventionRequired
         )

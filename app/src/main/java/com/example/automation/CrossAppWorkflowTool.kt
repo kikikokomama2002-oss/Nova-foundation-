@@ -223,7 +223,8 @@ class CrossAppWorkflowTool(
                     summary = result.summary,
                     data = result.toEvidenceMap() + mapOf("action" to action),
                     errorType = if (result.success) null else when (result.manualInterventionReason) {
-                        ManualInterventionReason.PERMISSION_REQUIRED -> ToolErrorType.PERMISSION_DENIED
+                        ManualInterventionReason.PERMISSION_REQUIRED ->
+                            if (engine.isAccessibilityConnected) ToolErrorType.EXECUTION_FAILED else ToolErrorType.PERMISSION_DENIED
                         ManualInterventionReason.AMBIGUOUS_TARGET -> ToolErrorType.INVALID_ARGUMENTS
                         ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED -> engine.accessibilityUnavailableErrorType()
                         ManualInterventionReason.UNSUPPORTED_APP_FLOW -> ToolErrorType.UNSUPPORTED_OPERATION

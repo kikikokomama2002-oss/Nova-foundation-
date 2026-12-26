@@ -389,7 +389,7 @@ class AgentPlanner(
             RegexOption.IGNORE_CASE
         )
         private val EXPLICIT_DEVICE_ACTION_REGEX = Regex(
-            """\b(my\s+battery|battery\s+level|battery\s+percentage|check\s+battery|check\s+my\s+storage|check\s+storage|device\s+storage|device\s+ram|available\s+ram|my\s+files|in\s+my\s+folder|working\s+folder|open\s+the\s+app|launch\s+|create\s+a?\s*file|read\s+the\s+file|read\s+file|write\s+file|delete\s+file|rename\s+file|set\s+(?:an?\s+)?alarm|start\s+(?:a\s+)?timer|calendar\s+event|open\s+settings|wifi\s+settings|bluetooth\s+settings|compose\s+whatsapp|send\s+whatsapp|shizuku|package\s+info|installed\s+apps|open\s+camera|open\s+maps|send\s+sms|send\s+email|dial\s+|create\s+(?:a\s+)?note|save\s+(?:a\s+)?note|write\s+(?:a\s+)?note|automation\s+status|share\s+.+\s+to\s+)\b""",
+            """\b(my\s+battery|battery\s+level|battery\s+percentage|check\s+battery|check\s+my\s+storage|check\s+storage|device\s+storage|device\s+ram|available\s+ram|my\s+files|in\s+my\s+folder|working\s+folder|open\s+the\s+app|launch\s+|create\s+a?\s*file|read\s+the\s+file|read\s+file|write\s+file|delete\s+file|rename\s+file|set\s+(?:an?\s+)?alarm|start\s+(?:a\s+)?timer|calendar\s+event|open\s+settings|wifi\s+settings|bluetooth\s+settings|compose\s+whatsapp|send\s+whatsapp|via\s+whatsapp|on\s+whatsapp|using\s+whatsapp|through\s+whatsapp|accessibility\s*(?:self[\s-]?)?test|shizuku|package\s+info|installed\s+apps|open\s+camera|open\s+maps|send\s+sms|send\s+email|dial\s+|create\s+(?:a\s+)?note|save\s+(?:a\s+)?note|write\s+(?:a\s+)?note|automation\s+status|share\s+.+\s+to\s+)\b""",
             RegexOption.IGNORE_CASE
         )
 
@@ -540,7 +540,8 @@ class AgentPlanner(
                 }
                 appendLine("- ${t.id} (${t.riskLevel.name}): ${t.description} | params=[$params]")
             }
-            appendLine("\nCross-app workflows: prefer cross_app_workflow (create_note_direct / share_to_app) to bypass generic Share Sheets. In multi-step plans, pass prior step outputs using {{prev_results}}, {{battery}}, {{storage}}, {{memory}}, or {{step_1}}.")
+            appendLine("\nCross-app workflows: prefer cross_app_workflow (create_note_direct / share_to_app / send_message) to bypass generic Share Sheets. In multi-step plans, pass prior step outputs using {{prev_results}}, {{battery}}, {{storage}}, {{memory}}, or {{step_1}}.")
+            appendLine("UI automation rules: (1) For UI search tasks, always complete open/focus search -> set_text -> activate Search button or ime_enter -> verify results (do not stop after set_text). (2) For explicit WhatsApp send requests, use cross_app_workflow action=\"send_message\" target_app=\"WhatsApp\" (never silently downgrade to SMS). (3) Never propose opening Accessibility Settings when Accessibility is already reported connected.")
             appendLine("Respond ONLY with JSON in this exact format:")
             appendLine(
                 """{"plan_type":"TOOL_EXECUTION","rationale":"...","direct_response":null,"completion_criteria":["..."],"steps":[{"step_id":"s1","description":"...","objective":"...","tool_id":"...","arguments":{},"depends_on":[],"expected_result":"..."}]}"""

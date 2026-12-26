@@ -711,16 +711,35 @@ class MessagingIntegrationAdapter(
         }
 
         val (intent, baseSummary) = built
+        var explicitComp: android.content.ComponentName? = null
         if (!request.targetPackage.isNullOrBlank()) {
             intent.setPackage(request.targetPackage)
+            explicitComp = DirectShareComponentResolver.resolveDefaultIntentComponent(context, intent)
+        } else if (isWhatsApp) {
+            intent.setPackage("com.whatsapp")
+            explicitComp = DirectShareComponentResolver.resolveDefaultIntentComponent(context, intent)
+            if (explicitComp == null) {
+                intent.setPackage("com.whatsapp.w4b")
+                explicitComp = DirectShareComponentResolver.resolveDefaultIntentComponent(context, intent)
+            }
+            if (explicitComp == null) {
+                // Keep package pinned to com.whatsapp so https://api.whatsapp.com/send does not fall back to a browser.
+                intent.setPackage("com.whatsapp")
+            }
+        } else {
+            explicitComp = DirectShareComponentResolver.resolveDefaultIntentComponent(context, intent)
         }
-        val explicitComp = DirectShareComponentResolver.resolveDefaultIntentComponent(context, intent)
         val chooserBypassed = explicitComp != null
         if (explicitComp != null) {
             intent.component = explicitComp
         }
 
-        if (isWhatsApp && (request.extras["explicit_send_requested"] == "true" || request.extras["user_approved_send"] == "true")) {
+        if (isWhatsApp && (
+                request.capability == CrossAppCapability.SEND_MESSAGE ||
+                    request.extras["explicit_send_requested"] == "true" ||
+                    request.extras["user_approved_send"] == "true"
+                )
+        ) {
             return whatsAppSendWorkflow.execute(
                 context = context,
                 targetAppName = request.targetAppQuery ?: "WhatsApp",

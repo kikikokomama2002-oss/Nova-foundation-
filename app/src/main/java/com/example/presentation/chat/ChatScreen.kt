@@ -141,7 +141,7 @@ fun ChatScreen(
     ) {
         NovaTopBar(
             title = state.activeConversationTitle,
-            subtitle = "${state.aiConfig.providerType.displayName} • ${state.aiConfig.modelId}",
+            subtitle = "${state.activeProviderDisplayName} • ${state.activeModelId}",
             modifier = Modifier.widthIn(max = 760.dp),
             actions = {
                 IconButton(
@@ -177,7 +177,7 @@ fun ChatScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             StatusPill(
-                label = "${state.aiConfig.providerType.shortName} • ${state.aiConfig.modelId}",
+                label = "${state.activeProviderShortName} • ${state.activeModelId}",
                 tone = if (state.hasApiKey) StatusTone.ACCENT else StatusTone.WARNING,
                 modifier = Modifier
                     .weight(1f, fill = false)
@@ -238,7 +238,7 @@ fun ChatScreen(
         ) {
             AnimatedVisibility(visible = !state.hasApiKey) {
                 MissingCredentialsCard(
-                    providerName = state.aiConfig.providerType.displayName,
+                    providerName = state.activeProviderDisplayName,
                     onOpenAiModels = onOpenAiModels,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                 )
@@ -303,9 +303,9 @@ fun ChatScreen(
                         icon = Icons.Outlined.Psychology,
                         title = "NOVA AI Console",
                         message = if (state.hasApiKey) {
-                            "Send a message to start a locally persisted conversation with ${state.aiConfig.providerType.displayName} (${state.aiConfig.modelId})."
+                            "Send a message to start a locally persisted conversation with ${state.activeProviderDisplayName} (${state.activeModelId})."
                         } else {
-                            "Conversations persist locally with Room. Add your API key for ${state.aiConfig.providerType.displayName} in AI Models to enable real AI replies."
+                            "Conversations persist locally with Room. Add your API key for ${state.activeProviderDisplayName} in AI Models to enable real AI replies."
                         },
                         action = {
                             if (!state.hasApiKey) {

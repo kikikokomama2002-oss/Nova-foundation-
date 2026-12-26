@@ -17,7 +17,8 @@ data class AccessibilitySelfTestStep(
     val detail: String,
     val usedCoordinateFallback: Boolean = false,
     val observedPackage: String? = null,
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    val executionMethod: String? = null
 )
 
 data class AccessibilitySelfTestReport(
@@ -47,6 +48,10 @@ data class AccessibilitySelfTestReport(
         put("step_log", formatStepLog())
         put("workflow_stage", if (passed) WorkflowStage.FINAL_VERIFIED.label else WorkflowStage.BLOCKED.label)
         put("workflow_stage_code", if (passed) WorkflowStage.FINAL_VERIFIED.name else WorkflowStage.BLOCKED.name)
+        val methods = steps.mapNotNull { it.executionMethod?.takeIf(String::isNotBlank) }.distinct()
+        if (methods.isNotEmpty()) {
+            put("ui_execution_methods", methods.joinToString(", "))
+        }
         put(com.example.domain.model.ExecutionMethod.EVIDENCE_KEY, "NovaAccessibilityService (Accessibility-Only Self-Test)")
         put(com.example.domain.model.ExecutionMethod.VERIFIED_KEY, passed.toString())
         put(com.example.domain.model.ExecutionMethod.REQUIRES_USER_INTERACTION_KEY, (!passed).toString())
@@ -54,7 +59,8 @@ data class AccessibilitySelfTestReport(
 
     fun formatStepLog(): String = steps.joinToString("\n") { s ->
         val fb = if (s.usedCoordinateFallback) " [bounds-tap]" else ""
-        "${s.number}. [${s.status.name}] ${s.name}$fb: ${s.detail}"
+        val method = s.executionMethod?.let { " [$it]" }.orEmpty()
+        "${s.number}. [${s.status.name}] ${s.name}$method$fb: ${s.detail}"
     }
 }
 
@@ -179,7 +185,8 @@ class AccessibilitySelfTestRunner(
                 status = SelfTestStepStatus.PASS,
                 detail = "Launched $settingsPkg via normal launcher Intent (no Battery Intent, no Shizuku).",
                 observedPackage = settingsPkg,
-                durationMs = (clockFn() - s2Start).coerceAtLeast(0L)
+                durationMs = (clockFn() - s2Start).coerceAtLeast(0L),
+                executionMethod = "Android Intent"
             )
         )
 
@@ -282,7 +289,12 @@ class AccessibilitySelfTestRunner(
                 detail = "$searchClickDetail; search input opened on ${searchScreenSnap.packageName}.",
                 usedCoordinateFallback = searchUsedFallback,
                 observedPackage = searchScreenSnap.packageName,
-                durationMs = (clockFn() - s5Start).coerceAtLeast(0L)
+                durationMs = (clockFn() - s5Start).coerceAtLeast(0L),
+                executionMethod = if (searchUsedFallback) {
+                    UiAutomationStateMachine.METHOD_A11Y_GESTURE
+                } else {
+                    UiAutomationStateMachine.METHOD_A11Y_SEMANTIC_CLICK
+                }
             )
         )
 
@@ -350,7 +362,12 @@ class AccessibilitySelfTestRunner(
                 detail = "Verified \"$SEARCH_QUERY\" inside editable search field via Accessibility node tree.",
                 usedCoordinateFallback = textFallback,
                 observedPackage = typedSnap.packageName,
-                durationMs = (clockFn() - s6Start).coerceAtLeast(0L)
+                durationMs = (clockFn() - s6Start).coerceAtLeast(0L),
+                executionMethod = if (textFallback) {
+                    "${UiAutomationStateMachine.METHOD_A11Y_GESTURE} + ${UiAutomationStateMachine.METHOD_A11Y_SET_TEXT}"
+                } else {
+                    UiAutomationStateMachine.METHOD_A11Y_SET_TEXT
+                }
             )
         )
 
@@ -361,11 +378,33 @@ class AccessibilitySelfTestRunner(
         var resultsSnap = waitForSnapshot(driver, isCancelled) { snap ->
             findBatteryResultNode(snap) != null
         }
+        var searchActivationMethod: String? = null
+        if (resultsSnap == null) {
+            // Try an explicit clickable Search / Submit button before/alongside IME Search/Enter.
+            val submitBtn = findSearchSubmitButton(typedSnap)
+            if (submitBtn != null) {
+                val (btnOk, btnFallback, _) = clickNodeWithFallback(driver, submitBtn)
+                if (btnFallback) usedFallback = true
+                if (btnOk) {
+                    searchActivationMethod = if (btnFallback) {
+                        UiAutomationStateMachine.METHOD_A11Y_GESTURE
+                    } else {
+                        UiAutomationStateMachine.METHOD_A11Y_SEMANTIC_CLICK
+                    }
+                    resultsSnap = waitForSnapshot(driver, isCancelled) { snap ->
+                        findBatteryResultNode(snap) != null
+                    }
+                }
+            }
+        }
         if (resultsSnap == null) {
             // Some OEM Settings apps wait for IME Search/Enter before displaying results.
             val currentEdit = findEditableSearchInput(typedSnap)
             if (currentEdit != null) {
-                driver.performImeEnter(currentEdit.nodeId)
+                val imeOk = driver.performImeEnter(currentEdit.nodeId)
+                if (imeOk) {
+                    searchActivationMethod = UiAutomationStateMachine.METHOD_A11Y_IME_ENTER
+                }
                 resultsSnap = waitForSnapshot(driver, isCancelled) { snap ->
                     findBatteryResultNode(snap) != null
                 }
@@ -380,7 +419,8 @@ class AccessibilitySelfTestRunner(
                 AccessibilitySelfTestStep(
                     7, "Find Battery Result", SelfTestStepStatus.FAIL, msg,
                     observedPackage = last?.packageName,
-                    durationMs = (clockFn() - s7Start).coerceAtLeast(0L)
+                    durationMs = (clockFn() - s7Start).coerceAtLeast(0L),
+                    executionMethod = searchActivationMethod
                 )
             )
             return finish(false, "Battery search result not found.", msg, driver.driverLabel, preview)
@@ -390,9 +430,14 @@ class AccessibilitySelfTestRunner(
                 number = 7,
                 name = "Find Battery Result",
                 status = SelfTestStepStatus.PASS,
-                detail = "Matched ${batteryResult.nodeId} (${describeNode(batteryResult)}).",
+                detail = buildString {
+                    append("Matched ${batteryResult.nodeId} (${describeNode(batteryResult)})")
+                    if (searchActivationMethod != null) append(" after search activation via $searchActivationMethod")
+                    append(".")
+                },
                 observedPackage = resultsSnap.packageName,
-                durationMs = (clockFn() - s7Start).coerceAtLeast(0L)
+                durationMs = (clockFn() - s7Start).coerceAtLeast(0L),
+                executionMethod = searchActivationMethod
             )
         )
 
@@ -419,7 +464,12 @@ class AccessibilitySelfTestRunner(
                 detail = batteryClickDetail,
                 usedCoordinateFallback = batteryUsedFallback,
                 observedPackage = resultsSnap.packageName,
-                durationMs = (clockFn() - s8Start).coerceAtLeast(0L)
+                durationMs = (clockFn() - s8Start).coerceAtLeast(0L),
+                executionMethod = if (batteryUsedFallback) {
+                    UiAutomationStateMachine.METHOD_A11Y_GESTURE
+                } else {
+                    UiAutomationStateMachine.METHOD_A11Y_SEMANTIC_CLICK
+                }
             )
         )
 
@@ -547,6 +597,30 @@ class AccessibilitySelfTestRunner(
             }
         }
         return null
+    }
+
+    private fun findSearchSubmitButton(snap: UiScreenSnapshot): AccessibleNode? {
+        val candidates = snap.allNodes.filter { node ->
+            node.isVisible &&
+                node.isEnabled &&
+                node.isEffectivelyClickable &&
+                !node.isEffectivelyEditable
+        }
+        val submitIdSuffixes = listOf("search_go_btn", "search_mag_icon", "action_search", "ime_search")
+        for (suffix in submitIdSuffixes) {
+            val match = candidates.firstOrNull {
+                it.viewIdResourceName?.endsWith(suffix, ignoreCase = true) == true ||
+                    it.viewIdResourceName?.contains(suffix, ignoreCase = true) == true
+            }
+            if (match != null) return match
+        }
+        return candidates.firstOrNull { node ->
+            val label = node.text?.trim().orEmpty()
+            val desc = node.contentDescription?.trim().orEmpty()
+            label.equals("Search", ignoreCase = true) ||
+                desc.equals("Submit query", ignoreCase = true) ||
+                desc.equals("Search", ignoreCase = true)
+        }
     }
 
     private fun findBatteryResultNode(snap: UiScreenSnapshot): AccessibleNode? {

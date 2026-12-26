@@ -127,6 +127,10 @@ data class CrossAppExecutionResult(
                 "ui_transitions",
                 uiTransitions.takeLast(8).joinToString(" -> ") { "${it.state.name}:${it.actionLabel}(${it.outcome})" }
             )
+            val methods = uiTransitions.mapNotNull { it.executionMethod?.takeIf(String::isNotBlank) }.distinct()
+            if (methods.isNotEmpty()) {
+                put("ui_execution_methods", methods.joinToString(", "))
+            }
         }
         putAll(metadata)
     }
@@ -205,9 +209,31 @@ data class UiScreenSnapshot(
                 )
         }
 
-    fun isPermissionPrompt(): Boolean =
-        packageName.contains("permissioncontroller", ignoreCase = true) ||
-            (containsText("Allow") && (containsText("Deny") || containsText("Don't allow")))
+    fun isPermissionPrompt(ownPackageName: String? = null): Boolean {
+        val pkgLower = packageName.lowercase()
+        // Never misclassify NOVA's own UI or Android Settings / Accessibility Settings as a runtime permission prompt.
+        if (!ownPackageName.isNullOrBlank() && pkgLower == ownPackageName.lowercase()) return false
+        if (pkgLower == "com.android.settings" || pkgLower.endsWith(".settings") || pkgLower.contains("settings.intelligence")) {
+            return false
+        }
+        val isPermissionPkg = pkgLower in KNOWN_PERMISSION_CONTROLLER_PACKAGES ||
+            pkgLower.contains("permissioncontroller")
+        if (!isPermissionPkg) return false
+
+        val activityLower = activityName.orEmpty().lowercase()
+        if (activityLower.contains("grantpermissions")) return true
+
+        val clickableLabels = allNodes
+            .filter { it.isVisible && it.isEnabled && it.isEffectivelyClickable }
+            .flatMap { listOfNotNull(it.text?.trim()?.lowercase(), it.contentDescription?.trim()?.lowercase()) }
+        val hasAllowButton = clickableLabels.any {
+            it == "allow" || it == "while using the app" || it == "only this time" || it == "allow all the time"
+        }
+        val hasDenyButton = clickableLabels.any {
+            it == "deny" || it == "don't allow" || it == "do not allow" || it == "ask every time"
+        }
+        return hasAllowButton && hasDenyButton
+    }
 
     fun isDialogOverlay(): Boolean {
         val pkgLower = packageName.lowercase()
@@ -216,6 +242,16 @@ data class UiScreenSnapshot(
                 it.className.contains("Dialog", ignoreCase = true)
         }
         return hasAlertClass || pkgLower == "android" && (containsText("OK") || containsText("Cancel") || containsText("Allow"))
+    }
+
+    companion object {
+        private val KNOWN_PERMISSION_CONTROLLER_PACKAGES = setOf(
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "com.samsung.android.permissioncontroller",
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller"
+        )
     }
 }
 
@@ -340,7 +376,8 @@ data class UiStateTransitionRecord(
     val screenPackage: String?,
     val outcome: String,
     val usedCoordinateFallback: Boolean = false,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val executionMethod: String? = null
 )
 
 data class UiAutomationRunReport(

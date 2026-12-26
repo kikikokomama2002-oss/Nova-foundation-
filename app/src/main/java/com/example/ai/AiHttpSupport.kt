@@ -17,8 +17,11 @@ import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.cert.CertificateException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -193,7 +196,7 @@ internal object AiHttpSupport {
             )
 
             is SocketTimeoutException -> AiChatError.Timeout(safeMsg)
-            is SSLException -> AiChatError.TlsFailure(safeMsg)
+            is SSLException -> classifySslException(throwable, safeMsg, isStreaming)
             is ConnectException -> AiChatError.NetworkUnavailable(safeMsg)
             is EOFException -> AiChatError.StreamingInterrupted(safeMsg)
             is IOException -> if (isStreaming) {
@@ -203,6 +206,49 @@ internal object AiHttpSupport {
             }
 
             else -> AiChatError.NetworkError(safeMsg)
+        }
+    }
+
+    private fun classifySslException(
+        throwable: SSLException,
+        safeMsg: String,
+        isStreaming: Boolean
+    ): AiChatError {
+        val lower = safeMsg.lowercase()
+        val hasCertOrHandshakeCause = generateSequence<Throwable>(throwable) { it.cause }
+            .take(5)
+            .any {
+                it is SSLHandshakeException ||
+                    it is SSLPeerUnverifiedException ||
+                    it is CertificateException
+            }
+        val isConnectionDrop = lower.contains("connection closed") ||
+            lower.contains("connection reset") ||
+            lower.contains("broken pipe") ||
+            lower.contains("unexpected end of stream") ||
+            lower.contains("eof") ||
+            lower.contains("socket closed") ||
+            lower.contains("read error") && lower.contains("reset")
+        val mentionsCertOrHandshake = lower.contains("handshake") ||
+            lower.contains("certificate") ||
+            lower.contains("certpath") ||
+            lower.contains("trust anchor") ||
+            lower.contains("untrusted") ||
+            lower.contains("peer not authenticated") ||
+            lower.contains("hostname") ||
+            lower.contains("pin") ||
+            lower.contains("cipher") ||
+            lower.contains("protocol") ||
+            lower.contains("pkix") ||
+            lower.contains("sslv") ||
+            lower.contains("tlsv")
+        return when {
+            hasCertOrHandshakeCause || (mentionsCertOrHandshake && !isConnectionDrop) ->
+                AiChatError.TlsFailure(safeMsg)
+            isStreaming ->
+                AiChatError.StreamingInterrupted(safeMsg)
+            else ->
+                AiChatError.NetworkError("Endpoint closed TLS connection unexpectedly: $safeMsg")
         }
     }
 

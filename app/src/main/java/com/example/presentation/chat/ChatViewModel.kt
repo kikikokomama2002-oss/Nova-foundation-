@@ -78,6 +78,9 @@ data class ChatUiState(
     val isStreaming: Boolean = false,
     val hasApiKey: Boolean = false,
     val aiConfig: AiProviderConfig = AiProviderConfig(),
+    val activeProviderDisplayName: String = AiProviderConfig().providerType.displayName,
+    val activeProviderShortName: String = AiProviderConfig().providerType.shortName,
+    val activeModelId: String = AiProviderConfig().modelId,
     val errorBanner: String? = null,
     val errorDiagnosticCode: String? = null,
     val canRetryLast: Boolean = false,
@@ -193,9 +196,13 @@ class ChatViewModel(
     ) { conversations, selectedId, messages, prefs, transient ->
         val resolvedId = selectedId ?: conversations.firstOrNull()?.id
         val activeConv = conversations.find { it.id == resolvedId }
+        val customCfg = if (prefs.aiConfig.isUsingCustomChatProvider) {
+            providerFactory.resolveCustomProviderConfig(prefs.aiConfig.activeCustomProviderId.orEmpty())
+        } else {
+            null
+        }
         val hasKey = if (prefs.aiConfig.isUsingCustomChatProvider) {
             val cid = prefs.aiConfig.activeCustomProviderId.orEmpty()
-            val customCfg = providerFactory.resolveCustomProviderConfig(cid)
             when {
                 customCfg == null -> credentialRepository.hasCustomApiKey(cid)
                 customCfg.authType == CustomAuthType.NONE -> true
@@ -204,6 +211,21 @@ class ChatViewModel(
         } else {
             prefs.aiConfig.providerType.supportsDirectApiKey &&
                 credentialRepository.hasApiKey(prefs.aiConfig.providerType)
+        }
+        val activeProviderDisplayName = if (prefs.aiConfig.isUsingCustomChatProvider) {
+            customCfg?.displayName?.takeIf { it.isNotBlank() } ?: "Custom Provider"
+        } else {
+            prefs.aiConfig.providerType.displayName
+        }
+        val activeProviderShortName = if (prefs.aiConfig.isUsingCustomChatProvider) {
+            customCfg?.displayName?.takeIf { it.isNotBlank() } ?: "Custom"
+        } else {
+            prefs.aiConfig.providerType.shortName
+        }
+        val activeModelId = if (prefs.aiConfig.isUsingCustomChatProvider) {
+            prefs.aiConfig.activeCustomModelId?.takeIf { it.isNotBlank() } ?: prefs.aiConfig.modelId
+        } else {
+            prefs.aiConfig.modelId
         }
         ChatUiState(
             conversations = conversations,
@@ -214,6 +236,9 @@ class ChatViewModel(
             isStreaming = transient.streaming,
             hasApiKey = hasKey,
             aiConfig = prefs.aiConfig,
+            activeProviderDisplayName = activeProviderDisplayName,
+            activeProviderShortName = activeProviderShortName,
+            activeModelId = activeModelId,
             errorBanner = transient.error,
             errorDiagnosticCode = transient.errorCode,
             canRetryLast = transient.failedPrompt != null && !transient.streaming,

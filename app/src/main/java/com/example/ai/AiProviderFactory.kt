@@ -147,6 +147,7 @@ class AiProviderFactory(
                 val modelProfile = repo.getModel(custom.id, customModelId)
                 val key = credentialRepository.getCustomApiKey(custom.id)
                 val effective = config.copy(
+                    providerType = AiProviderType.OPENAI,
                     modelId = customModelId,
                     baseUrl = custom.baseUrl,
                     maxOutputTokens = custom.maxOutputTokens,

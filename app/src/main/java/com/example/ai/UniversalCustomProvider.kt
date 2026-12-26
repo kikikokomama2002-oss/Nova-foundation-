@@ -386,14 +386,14 @@ class UniversalCustomProvider(
         isStreaming: Boolean
     ): AiChatError {
         val mapped = AiHttpSupport.mapThrowable(t, host, apiKey, isStreaming = isStreaming)
-        val redactedMsg = sanitize(mapped.userMessage, apiKey)
         return when (mapped) {
-            is AiChatError.Timeout -> AiChatError.Timeout(redactedMsg)
-            is AiChatError.TlsFailure -> AiChatError.TlsFailure(redactedMsg)
+            is AiChatError.Timeout -> AiChatError.Timeout(sanitize(mapped.detail, apiKey))
+            is AiChatError.TlsFailure -> AiChatError.TlsFailure(sanitize(mapped.detail, apiKey))
             is AiChatError.DnsFailure -> AiChatError.DnsFailure(sanitize(mapped.host, apiKey))
-            is AiChatError.NetworkUnavailable -> AiChatError.NetworkUnavailable(redactedMsg)
-            is AiChatError.StreamingInterrupted -> AiChatError.StreamingInterrupted(redactedMsg)
-            else -> AiChatError.NetworkError(redactedMsg)
+            is AiChatError.NetworkUnavailable -> AiChatError.NetworkUnavailable(sanitize(mapped.detail, apiKey))
+            is AiChatError.StreamingInterrupted -> AiChatError.StreamingInterrupted(sanitize(mapped.detail, apiKey))
+            is AiChatError.NetworkError -> AiChatError.NetworkError(sanitize(mapped.detail, apiKey))
+            else -> AiChatError.NetworkError(sanitize(mapped.userMessage, apiKey))
         }
     }
 }

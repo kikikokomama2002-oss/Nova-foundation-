@@ -52,6 +52,9 @@ class CrossAppExecutionEngine(
         isCancelled: () -> Boolean = { false }
     ): AccessibilitySelfTestReport = uiAutomationBridge.runSettingsBatterySelfTest(isCancelled = isCancelled)
 
+    val isAccessibilityConnected: Boolean
+        get() = uiAutomationBridge.isServiceConnected
+
     fun accessibilityUnavailableErrorType(): com.example.domain.model.ToolErrorType = when {
         !uiAutomationBridge.isServiceDeclared -> com.example.domain.model.ToolErrorType.UNSUPPORTED_OPERATION
         uiAutomationBridge.isEnabledInSettings && !uiAutomationBridge.isServiceConnected ->
@@ -126,7 +129,12 @@ class CrossAppExecutionEngine(
                     strategyAttempts = attempts
                 )
             }
-            val machine = UiAutomationStateMachine(activeDriver, delayFn = delayFn, clockFn = clockFn)
+            val machine = UiAutomationStateMachine(
+                driver = activeDriver,
+                delayFn = delayFn,
+                clockFn = clockFn,
+                ownPackageName = context.packageName
+            )
             val uiReport = machine.executeWorkflow(request.automationSteps, isCancelled = isCancelled)
             val verified = uiReport.completed && uiReport.reachedStage.isFullyVerifiedCompletion
             attempts.add(
@@ -164,6 +172,7 @@ class CrossAppExecutionEngine(
         }
 
         // 1 & 2. Evaluate registered modular adapters (sorted by priority; NATIVE_API adapters have priority <= 5)
+        var lastMeaningfulAdapterFailure: CrossAppExecutionResult? = null
         val candidates = integrationRegistry.findCandidates(request, context)
         if (candidates.isEmpty()) {
             attempts.add(
@@ -200,6 +209,14 @@ class CrossAppExecutionEngine(
                     result.metadata["whatsapp_send_state"] == WhatsAppSendState.SEND_OUTCOME_UNCERTAIN.name
                 ) {
                     return result.copy(strategyAttempts = attempts + result.strategyAttempts)
+                }
+                // Preserve real adapter failures so we don't overwrite them with generic boilerplate at the end.
+                if (lastMeaningfulAdapterFailure == null ||
+                    result.metadata.containsKey("whatsapp_send_state") ||
+                    result.uiTransitions.isNotEmpty() ||
+                    !result.errorDetail.isNullOrBlank()
+                ) {
+                    lastMeaningfulAdapterFailure = result
                 }
                 // If adapter failed because app doesn't expose direct flow, continue evaluating fallbacks
                 if (adapterStrategy == ExecutionStrategy.NATIVE_API && candidates.size == 1) {
@@ -255,7 +272,12 @@ class CrossAppExecutionEngine(
 
         // 5. Standalone Accessibility UI Automation if connected AND explicit automation steps were provided
         if (activeDriver != null && activeDriver.isConnected && request.automationSteps.isNotEmpty()) {
-            val machine = UiAutomationStateMachine(activeDriver, delayFn = delayFn, clockFn = clockFn)
+            val machine = UiAutomationStateMachine(
+                driver = activeDriver,
+                delayFn = delayFn,
+                clockFn = clockFn,
+                ownPackageName = context.packageName
+            )
             val uiReport = machine.executeWorkflow(request.automationSteps, isCancelled = isCancelled)
             val verified = uiReport.completed && uiReport.reachedStage.isFullyVerifiedCompletion
             attempts.add(
@@ -357,6 +379,12 @@ class CrossAppExecutionEngine(
                 contentPreview = textPayload.take(240),
                 errorDetail = launched.exceptionOrNull()?.message,
                 strategyAttempts = attempts
+            )
+        }
+
+        if (lastMeaningfulAdapterFailure != null) {
+            return lastMeaningfulAdapterFailure.copy(
+                strategyAttempts = attempts + lastMeaningfulAdapterFailure.strategyAttempts
             )
         }
 

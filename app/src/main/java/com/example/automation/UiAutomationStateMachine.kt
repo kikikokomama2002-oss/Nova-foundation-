@@ -36,7 +36,8 @@ interface UiAutomationDriver {
 class UiAutomationStateMachine(
     private val driver: UiAutomationDriver,
     private val delayFn: suspend (Long) -> Unit = { ms -> delay(ms) },
-    private val clockFn: () -> Long = { System.currentTimeMillis() }
+    private val clockFn: () -> Long = { System.currentTimeMillis() },
+    private val ownPackageName: String? = null
 ) {
 
     suspend fun executeWorkflow(
@@ -485,7 +486,7 @@ class UiAutomationStateMachine(
             val snap = driver.captureScreen()
             last = snap
             if (snap != null) {
-                if (snap.isPermissionPrompt()) {
+                if (snap.isPermissionPrompt(ownPackageName = ownPackageName)) {
                     return ScreenWaitResult.PermissionPrompt(snap)
                 }
 
@@ -599,6 +600,17 @@ class UiAutomationStateMachine(
             is UiAutomationAction.Focus -> when (val m = UiElementFinder.find(snapshot, action.selector)) {
                 is UiNodeMatchResult.Matched -> {
                     val ok = driver.performFocus(m.candidate.node.nodeId)
+                    transitions.add(
+                        UiStateTransitionRecord(
+                            stepId = step.stepId,
+                            state = UiAutomationRunState.EXECUTING_ACTION,
+                            actionLabel = action.label,
+                            screenPackage = snapshot.packageName,
+                            outcome = if (ok) "Focused node ${m.candidate.node.nodeId}" else (driver.lastActionError ?: "performFocus returned false"),
+                            timestampMs = clockFn(),
+                            executionMethod = METHOD_A11Y_FOCUS
+                        )
+                    )
                     ActionOutcome(ok, if (ok) "Focused node" else (driver.lastActionError ?: "performFocus returned false"))
                 }
                 is UiNodeMatchResult.Ambiguous -> ActionOutcome(
@@ -620,6 +632,17 @@ class UiAutomationStateMachine(
                     ActionOutcome(false, "No focused or editable node found for IME Enter.")
                 } else {
                     val ok = driver.performImeEnter(node.nodeId)
+                    transitions.add(
+                        UiStateTransitionRecord(
+                            stepId = step.stepId,
+                            state = UiAutomationRunState.EXECUTING_ACTION,
+                            actionLabel = action.label,
+                            screenPackage = snapshot.packageName,
+                            outcome = if (ok) "IME Enter sent on ${node.nodeId}" else (driver.lastActionError ?: "performImeEnter returned false"),
+                            timestampMs = clockFn(),
+                            executionMethod = METHOD_A11Y_IME_ENTER
+                        )
+                    )
                     ActionOutcome(ok, if (ok) "IME Enter sent" else (driver.lastActionError ?: "performImeEnter returned false"))
                 }
             }
@@ -636,7 +659,8 @@ class UiAutomationStateMachine(
                                 action.label,
                                 snapshot.packageName,
                                 "Clicked node ${node.nodeId} (${m.candidate.matchedBy})",
-                                timestampMs = clockFn()
+                                timestampMs = clockFn(),
+                                executionMethod = METHOD_A11Y_SEMANTIC_CLICK
                             )
                         )
                         ActionOutcome(true, "Clicked (${m.candidate.matchedBy})")
@@ -654,7 +678,8 @@ class UiAutomationStateMachine(
                                     "Node click and bounds-tap fallback both failed: ${driver.lastActionError ?: "unknown"}"
                                 },
                                 usedCoordinateFallback = true,
-                                timestampMs = clockFn()
+                                timestampMs = clockFn(),
+                                executionMethod = METHOD_A11Y_GESTURE
                             )
                         )
                         ActionOutcome(
@@ -718,7 +743,8 @@ class UiAutomationStateMachine(
                                 "Driver failed to set text: $err"
                             },
                             usedCoordinateFallback = usedCoords,
-                            timestampMs = clockFn()
+                            timestampMs = clockFn(),
+                            executionMethod = if (usedCoords) "$METHOD_A11Y_GESTURE + $METHOD_A11Y_SET_TEXT" else METHOD_A11Y_SET_TEXT
                         )
                     )
                     ActionOutcome(ok, if (ok) "Text set" else err, usedCoordinates = usedCoords)
@@ -776,7 +802,8 @@ class UiAutomationStateMachine(
                         snapshot.packageName,
                         if (ok) "Coordinate fallback tap (${action.reason})" else "Coordinate tap failed: ${driver.lastActionError ?: "unknown"}",
                         usedCoordinateFallback = true,
-                        timestampMs = clockFn()
+                        timestampMs = clockFn(),
+                        executionMethod = METHOD_A11Y_GESTURE
                     )
                 )
                 ActionOutcome(
@@ -786,5 +813,13 @@ class UiAutomationStateMachine(
                 )
             }
         }
+    }
+
+    companion object {
+        const val METHOD_A11Y_SEMANTIC_CLICK = "Accessibility semantic click"
+        const val METHOD_A11Y_SET_TEXT = "Accessibility setText"
+        const val METHOD_A11Y_FOCUS = "Accessibility focus"
+        const val METHOD_A11Y_IME_ENTER = "Accessibility IME Enter"
+        const val METHOD_A11Y_GESTURE = "Accessibility gesture"
     }
 }

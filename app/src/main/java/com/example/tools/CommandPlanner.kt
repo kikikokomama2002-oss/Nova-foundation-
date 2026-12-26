@@ -388,29 +388,51 @@ class CommandPlanner(
             """\b(compose|draft|send|message)\s+(?:a\s+)?whatsapp(?:\s+message)?\s+to\s+([+\d][\d\s\-()]{2,}|.+?)(?:\s+saying\s+|\s*[:\-]\s*)(.+)$""",
             RegexOption.IGNORE_CASE
         ).find(command)
-        val whatsappTargetOnly = if (whatsappWithBody == null) {
+        val whatsappTargetBeforeVia = if (whatsappWithBody == null) {
+            Regex(
+                """\b(compose|draft|send|message)\s+(?:a\s+)?(?:message\s+)?to\s+([+\d][\d\s\-()]{2,}|.+?)\s+(?:via|on|using|through)\s+whatsapp(?:\s+saying\s+|\s*[:\-]\s*)(.+)$""",
+                RegexOption.IGNORE_CASE
+            ).find(command)
+        } else null
+        val whatsappBodyBeforeVia = if (whatsappWithBody == null && whatsappTargetBeforeVia == null) {
+            Regex(
+                """\b(compose|draft|send|message)\s+(?:a\s+)?(?:whatsapp\s+)?(?:message\s+)?["“]?(.+?)["”]?\s+to\s+([+\d][\d\s\-()]{2,}|.+?)\s+(?:via|on|using|through)\s+whatsapp\b""",
+                RegexOption.IGNORE_CASE
+            ).find(command)
+        } else null
+        val whatsappTargetOnly = if (whatsappWithBody == null && whatsappTargetBeforeVia == null && whatsappBodyBeforeVia == null) {
             Regex(
                 """\b(compose|draft|send|message)\s+(?:a\s+)?whatsapp(?:\s+message)?(?:\s+to\s+([+\d][\d\s\-()]{2,}|[^:,\-]+))?$""",
                 RegexOption.IGNORE_CASE
             ).find(command)
         } else null
-        val whatsappMatch = whatsappWithBody ?: whatsappTargetOnly
+        val whatsappMatch = whatsappWithBody ?: whatsappTargetBeforeVia ?: whatsappBodyBeforeVia ?: whatsappTargetOnly
         if (whatsappMatch != null && lower.contains("whatsapp")) {
             val verb = whatsappMatch.groupValues[1].trim().lowercase()
-            val target = whatsappMatch.groupValues[2].trim()
-            val body = if (whatsappWithBody != null) whatsappWithBody.groupValues[3].trim() else ""
-            if (verb == "send" && target.isNotEmpty() && body.isNotEmpty()) {
+            val target = when {
+                whatsappBodyBeforeVia != null -> whatsappBodyBeforeVia.groupValues[3].trim()
+                else -> whatsappMatch.groupValues[2].trim()
+            }
+            val rawBody = when {
+                whatsappWithBody != null -> whatsappWithBody.groupValues[3].trim()
+                whatsappTargetBeforeVia != null -> whatsappTargetBeforeVia.groupValues[3].trim()
+                whatsappBodyBeforeVia != null -> whatsappBodyBeforeVia.groupValues[2].trim()
+                else -> ""
+            }.trim('"', '“', '”', ' ')
+            val genericPlaceholderBodies = setOf("the message", "message", "a message", "text", "a text")
+            val effectiveBody = if (rawBody.lowercase() in genericPlaceholderBodies) "" else rawBody
+            if (verb == "send" && target.isNotEmpty() && effectiveBody.isNotEmpty()) {
                 val args = linkedMapOf(
                     "action" to "send_message",
                     "target_app" to "WhatsApp",
                     "contact" to target,
-                    "body" to body
+                    "body" to effectiveBody
                 )
                 proposals.add(ToolCallProposal(nextId(), com.example.automation.CrossAppWorkflowTool.TOOL_ID, args))
             } else {
                 val args = linkedMapOf("action" to "compose_whatsapp")
                 if (target.isNotEmpty()) args["target"] = target
-                if (body.isNotEmpty()) args["body"] = body
+                if (effectiveBody.isNotEmpty()) args["body"] = effectiveBody
                 proposals.add(ToolCallProposal(nextId(), DeviceActionsTool.TOOL_ID, args))
             }
         }
