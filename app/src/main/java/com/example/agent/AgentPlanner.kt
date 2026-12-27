@@ -90,7 +90,8 @@ class AgentPlanner(
             return buildDeterministicFallback(runId, goal, planVersion, limits)
         }
 
-        val prompt = buildPlanningPrompt(goal, workingContext, availableTools, limits)
+        val relevantTools = selectRelevantTools(goal, availableTools)
+        val prompt = buildPlanningPrompt(goal, workingContext, relevantTools, limits)
         val provider = if (useCustom) {
             providerFactory.getProviderForCustom(customCfg)
         } else {
@@ -523,6 +524,58 @@ class AgentPlanner(
             )
         }
 
+        /**
+         * Dynamically selects only tools relevant to the current goal so simple requests
+         * avoid shipping the full device tool catalog on every planning request.
+         * Falls back to the full list when the goal is broad/ambiguous or matches few terms.
+         */
+        internal fun selectRelevantTools(
+            goal: String,
+            allTools: List<ToolDefinition>
+        ): List<ToolDefinition> {
+            if (allTools.size <= 6) return allTools
+            val lower = goal.lowercase()
+            val keywords = AgentContextManager.extractKeywords(lower)
+            if (keywords.isEmpty()) return allTools
+
+            val scored = allTools.map { tool ->
+                val text = "${tool.id} ${tool.name} ${tool.description} ${tool.category.name}".lowercase()
+                val baseMatch = keywords.count { kw -> text.contains(kw) }
+                val domainBoost = when {
+                    tool.id == "cross_app_workflow" &&
+                        Regex("""whatsapp|telegram|note|samsung notes|keep|notion|share|send|message""").containsMatchIn(lower) -> 3
+                    tool.id == "ui_automation" &&
+                        Regex("""tap|click|button|screen|scroll|search|type|accessibility|self[\s-]?test|whatsapp|send|save""").containsMatchIn(lower) -> 3
+                    tool.id == "device_actions" &&
+                        Regex("""alarm|timer|calendar|camera|dial|call|sms|email|maps|whatsapp|note""").containsMatchIn(lower) -> 2
+                    tool.id == "device_diagnostics" &&
+                        Regex("""battery|storage|ram|memory|network|wifi|device|status|diagnostic""").containsMatchIn(lower) -> 3
+                    tool.id == "file_management" &&
+                        Regex("""file|folder|document|pdf|txt|read|write|create|delete|rename|saf|export""").containsMatchIn(lower) -> 3
+                    tool.id == "browser_control" &&
+                        Regex("""http|url|website|browser|web|search|google|open link""").containsMatchIn(lower) -> 3
+                    tool.id == "system_settings" &&
+                        Regex("""setting|wifi|bluetooth|display|brightness|volume|dnd|airplane""").containsMatchIn(lower) -> 3
+                    tool.id == "media_control" &&
+                        Regex("""music|media|play|pause|next|previous|track|song|spotify""").containsMatchIn(lower) -> 3
+                    tool.id == "app_control" &&
+                        Regex("""open|launch|app|switch""").containsMatchIn(lower) -> 2
+                    tool.id == "list_installed_apps" &&
+                        Regex("""installed|list apps|what apps|find app""").containsMatchIn(lower) -> 3
+                    tool.id == "clipboard" &&
+                        Regex("""clipboard|copy|paste""").containsMatchIn(lower) -> 3
+                    tool.id == "notifications" &&
+                        Regex("""notif|alert|remind""").containsMatchIn(lower) -> 3
+                    tool.id.startsWith("shizuku") &&
+                        Regex("""shizuku|adb|root|package|uid|selinux""").containsMatchIn(lower) -> 3
+                    else -> 0
+                }
+                tool to (baseMatch + domainBoost)
+            }
+            val matched = scored.filter { it.second > 0 }.sortedByDescending { it.second }.map { it.first }
+            return if (matched.size in 1..10) matched else allTools
+        }
+
         private fun buildPlanningPrompt(
             goal: String,
             workingContext: String,
@@ -541,7 +594,7 @@ class AgentPlanner(
                 appendLine("- ${t.id} (${t.riskLevel.name}): ${t.description} | params=[$params]")
             }
             appendLine("\nCross-app workflows: prefer cross_app_workflow (create_note_direct / share_to_app / send_message) to bypass generic Share Sheets. In multi-step plans, pass prior step outputs using {{prev_results}}, {{battery}}, {{storage}}, {{memory}}, or {{step_1}}.")
-            appendLine("UI automation rules: (1) For UI search tasks, always complete open/focus search -> set_text -> activate Search button or ime_enter -> verify results (do not stop after set_text). (2) For explicit WhatsApp send requests, use cross_app_workflow action=\"send_message\" target_app=\"WhatsApp\" (never silently downgrade to SMS). (3) Never propose opening Accessibility Settings when Accessibility is already reported connected.")
+            appendLine("UI automation & commit rules: (1) For UI search tasks, always complete open/focus search -> set_text -> activate Search button or ime_enter -> verify results (do not stop after set_text). (2) For explicit WhatsApp send requests, use cross_app_workflow action=\"send_message\" target_app=\"WhatsApp\" (never silently downgrade to SMS). (3) Never confuse drafting/opening/composing with completion: include the final commit step (Send/Save/Submit/Call) when authorized. (4) Never propose opening Accessibility Settings when Accessibility is already reported connected. (5) Never claim success without observed verification evidence.")
             appendLine("Respond ONLY with JSON in this exact format:")
             appendLine(
                 """{"plan_type":"TOOL_EXECUTION","rationale":"...","direct_response":null,"completion_criteria":["..."],"steps":[{"step_id":"s1","description":"...","objective":"...","tool_id":"...","arguments":{},"depends_on":[],"expected_result":"..."}]}"""

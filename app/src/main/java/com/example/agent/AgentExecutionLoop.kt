@@ -32,7 +32,8 @@ class AgentExecutionLoop(
     private val clockFn: () -> Long = { System.currentTimeMillis() },
     private val onRunVerifiedForMemory: (suspend (AgentRun, List<AgentPlanStep>, com.example.domain.model.AgentVerificationReport) -> Unit)? = null,
     private val decisionEngine: com.example.reasoning.DecisionEngine? = null,
-    private val notificationCoordinator: com.example.scheduler.NotificationCoordinator? = null
+    private val notificationCoordinator: com.example.scheduler.NotificationCoordinator? = null,
+    private val controlPlaneController: com.example.agent.control.AgentExecutionController? = null
 ) {
 
     suspend fun runLoop(
@@ -154,6 +155,108 @@ class AgentExecutionLoop(
             val hasValidFingerprintApproval = readyStep.approvalStatus == AgentApprovalStatus.APPROVED &&
                 approvedFingerprint != null &&
                 approvedFingerprint == resolvedFingerprint
+
+            val controller = controlPlaneController
+            val proposal = if (controller != null) {
+                val actionKind = com.example.agent.control.ControlPlaneProposal.inferActionKind(readyStep.toolId, resolvedArgs)
+                com.example.agent.control.ControlPlaneProposal(
+                    proposalId = "${readyStep.stepId}_v${run.planVersion}_a${readyStep.retryCount}",
+                    taskId = runId,
+                    stepId = readyStep.stepId,
+                    generation = run.planVersion,
+                    observationId = null,
+                    toolId = readyStep.toolId,
+                    description = readyStep.description,
+                    arguments = resolvedArgs,
+                    actionKind = actionKind,
+                    targetPackage = resolvedArgs["target_package"],
+                    targetDescription = resolvedArgs["target_app"] ?: resolvedArgs["contact"] ?: resolvedArgs["target"],
+                    isFinalCommit = actionKind.isFinalCommit,
+                    requiresObservation = readyStep.toolId == "ui_automation",
+                    riskLevel = readyStep.riskLevel,
+                    expectedOutcomeSummary = readyStep.expectedResult,
+                    expectedPackageAfter = resolvedArgs["expected_package_after"],
+                    expectedTextAfter = resolvedArgs["expected_text_after"],
+                    requiresUserConfirmation = readyStep.requiresApproval,
+                    approvedFingerprint = if (hasValidFingerprintApproval) approvedFingerprint else null,
+                    currentFingerprint = resolvedFingerprint
+                )
+            } else null
+
+            val admittedTicket = if (controller != null && proposal != null) {
+                val ticket = controller.admitAndObserve(
+                    taskId = runId,
+                    objective = run.goal,
+                    proposal = proposal,
+                    maxIterations = run.budgetLimits.maxIterations,
+                    maxDurationMs = run.budgetLimits.maxDurationMs
+                )
+                if (!ticket.decision.isAllowed) {
+                    recordEvent(
+                        runId,
+                        "ADMISSION_${ticket.decision.verdict.name}",
+                        "${readyStep.toolId}: ${ticket.decision.reason}",
+                        ticket.decision.ruleId
+                    )
+                    when (ticket.decision.verdict) {
+                        com.example.agent.control.AdmissionVerdict.REQUIRE_CONFIRMATION -> {
+                            agentRepository.upsertStep(
+                                startedStep.copy(
+                                    status = AgentStepStatus.WAITING_FOR_APPROVAL,
+                                    approvalStatus = AgentApprovalStatus.PENDING,
+                                    errorDetail = ticket.decision.reason
+                                )
+                            )
+                            return transitionRun(run, AgentTaskState.WAITING_FOR_APPROVAL, stopReason = ticket.decision.reason)
+                        }
+                        com.example.agent.control.AdmissionVerdict.BLOCKED_BY_CAPABILITY -> {
+                            val capState = ticket.decision.metadata["capability_state"].orEmpty()
+                            val verStatus = if (capState == "UNSUPPORTED") {
+                                AgentVerificationStatus.UNSUPPORTED
+                            } else {
+                                AgentVerificationStatus.WAITING_FOR_PERMISSION
+                            }
+                            agentRepository.upsertStep(
+                                startedStep.copy(
+                                    status = AgentStepStatus.FAILED,
+                                    errorCategory = AgentErrorCategory.MISSING_CAPABILITY_OR_PERMISSION,
+                                    errorDetail = SecretRedactor.redact(ticket.decision.reason),
+                                    verificationStatus = verStatus,
+                                    finishedAt = clockFn()
+                                )
+                            )
+                            return finalizeAndVerify(run.copy(budgetUsage = usage), agentRepository.getSteps(runId))
+                        }
+                        com.example.agent.control.AdmissionVerdict.REOBSERVE -> {
+                            // Fresh observation required; do not dispatch against stale screen state.
+                            agentRepository.upsertStep(
+                                startedStep.copy(
+                                    status = AgentStepStatus.FAILED,
+                                    errorCategory = AgentErrorCategory.UNEXPECTED_RESULT,
+                                    errorDetail = SecretRedactor.redact(ticket.decision.reason),
+                                    verificationStatus = AgentVerificationStatus.UNVERIFIED,
+                                    finishedAt = clockFn()
+                                )
+                            )
+                            return finalizeAndVerify(run.copy(budgetUsage = usage), agentRepository.getSteps(runId))
+                        }
+                        else -> {
+                            agentRepository.upsertStep(
+                                startedStep.copy(
+                                    status = AgentStepStatus.FAILED,
+                                    errorCategory = AgentErrorCategory.UNEXPECTED_RESULT,
+                                    errorDetail = SecretRedactor.redact(ticket.decision.reason),
+                                    verificationStatus = AgentVerificationStatus.FAILED,
+                                    finishedAt = clockFn()
+                                )
+                            )
+                            return finalizeAndVerify(run.copy(budgetUsage = usage), agentRepository.getSteps(runId))
+                        }
+                    }
+                }
+                ticket
+            } else null
+
             val result = try {
                 toolExecutionEngine.execute(
                     ToolExecutionRequest(
@@ -185,6 +288,20 @@ class AgentExecutionLoop(
                 throw ce
             }
 
+            val cpVerification = if (controller != null && admittedTicket != null) {
+                val dispatch = com.example.agent.control.NovaToolEngineMotor.resultToDispatch(
+                    proposal = admittedTicket.proposal,
+                    observation = admittedTicket.preObservation,
+                    result = result,
+                    nowMs = clockFn()
+                )
+                controller.settleAndVerify(
+                    ticket = admittedTicket,
+                    dispatch = dispatch,
+                    settleDelayMs = if (admittedTicket.proposal.requiresObservation) 150L else 0L
+                ) to dispatch
+            } else null
+
             val outcomeEval = decisionEngine?.evaluateStepOutcome(
                 run = run,
                 executedStep = startedStep,
@@ -208,6 +325,16 @@ class AgentExecutionLoop(
                     val safeEvidence = result.output
                         .filterKeys { !it.startsWith("_") }
                         .mapValues { SecretRedactor.redact(it.value) }
+                        .toMutableMap()
+                    if (cpVerification != null) {
+                        val (ver, disp) = cpVerification
+                        ver.preObservationId?.let { safeEvidence["cp_observation_pre"] = it }
+                        ver.postObservationId?.let { safeEvidence["cp_observation_post"] = it }
+                        safeEvidence["cp_dispatch_state"] = disp.dispatchState.name
+                        safeEvidence["cp_verification_state"] = ver.state.name
+                        safeEvidence["cp_backend"] = disp.backend.name
+                        safeEvidence["cp_action_kind"] = admittedTicket!!.proposal.actionKind.name
+                    }
                     val stepVerification = classifyStepVerificationStatus(readyStep.toolId, result)
                     agentRepository.upsertStep(
                         startedStep.copy(

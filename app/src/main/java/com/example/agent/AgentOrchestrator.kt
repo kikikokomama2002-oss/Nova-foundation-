@@ -46,10 +46,14 @@ class AgentOrchestrator(
     private val toolExecutionEngineRef: ToolExecutionEngine? = null,
     private val healthMonitor: com.example.tools.intelligence.ToolCapabilityHealthMonitor? = null,
     private val providerFactoryRef: com.example.ai.AiProviderFactory? = null,
-    private val notificationCoordinator: com.example.scheduler.NotificationCoordinator? = null
+    private val notificationCoordinator: com.example.scheduler.NotificationCoordinator? = null,
+    val controlPlaneController: com.example.agent.control.AgentExecutionController? = null
 ) {
     private val pauseFlags = ConcurrentHashMap<String, Boolean>()
     private val cancelFlags = ConcurrentHashMap<String, Boolean>()
+
+    fun exportDiagnosticsTrace(runId: String): String? =
+        controlPlaneController?.exportDiagnosticsTrace(runId)
 
     fun observeRuns(): Flow<List<AgentRun>> = agentRepository.observeRuns()
     fun observeSteps(runId: String): Flow<List<AgentPlanStep>> = agentRepository.observeSteps(runId)
@@ -252,6 +256,7 @@ class AgentOrchestrator(
                 errorDetail = null
             )
         )
+        controlPlaneController?.recordUserConfirmation(runId, stepId, approved = true, fingerprint = fingerprint, reason = "User approved step ${step.description}")
         logEvent(runId, "STEP_APPROVED", "User approved step: ${step.description}", step.toolId)
         logActivity("Agent Step Approved", "Approved ${step.toolId}", runId, false, null)
         runCatching { notificationCoordinator?.cancelApprovalNotification(runId) }
@@ -271,6 +276,7 @@ class AgentOrchestrator(
                 finishedAt = System.currentTimeMillis()
             )
         )
+        controlPlaneController?.recordUserConfirmation(runId, stepId, approved = false, fingerprint = null, reason = "User denied step ${step.description}")
         logEvent(runId, "STEP_DENIED", "User denied step: ${step.description}", step.toolId)
         logActivity("Agent Step Denied", "Denied ${step.toolId}", runId, false, null)
         runCatching { notificationCoordinator?.cancelApprovalNotification(runId) }
@@ -450,20 +456,25 @@ class AgentOrchestrator(
         return resumeRun(runId, config, apiKey, privacyRedactLogs)
     }
 
-    suspend fun pauseRun(runId: String) {
+    suspend fun pauseRun(runId: String, humanTakeover: Boolean = false) {
         pauseFlags[runId] = true
+        controlPlaneController?.requestPause(runId, humanTakeover = humanTakeover)
         val run = agentRepository.getRun(runId) ?: return
         if (!run.state.isTerminal && AgentStateManager.canTransition(run.state, AgentTaskState.PAUSED)) {
+            val reason = if (humanTakeover) "Paused for human takeover; re-observe before resuming." else "Paused by user."
             agentRepository.upsertRun(
-                run.copy(state = AgentTaskState.PAUSED, stopReason = "Paused by user.", updatedAt = System.currentTimeMillis())
+                run.copy(state = AgentTaskState.PAUSED, stopReason = reason, updatedAt = System.currentTimeMillis())
             )
-            logEvent(runId, "PAUSED", "Run paused by user.")
-            logActivity("Agent Paused", "Paused run: ${run.goal.take(60)}", runId, false, null)
+            logEvent(runId, if (humanTakeover) "HUMAN_TAKEOVER" else "PAUSED", reason)
+            logActivity(if (humanTakeover) "Human Takeover" else "Agent Paused", "Paused run: ${run.goal.take(60)}", runId, false, null)
         }
     }
 
+    suspend fun requestHumanTakeover(runId: String) = pauseRun(runId, humanTakeover = true)
+
     suspend fun cancelRun(runId: String) {
         cancelFlags[runId] = true
+        controlPlaneController?.requestCancel(runId)
         val run = agentRepository.getRun(runId) ?: return
         if (!run.state.isTerminal) {
             val steps = agentRepository.getSteps(runId)
@@ -727,11 +738,32 @@ class AgentOrchestrator(
             decisionEngine: com.example.reasoning.DecisionEngine? = com.example.reasoning.DecisionEngine.createDefault(commandPlanner),
             permissionRepository: com.example.domain.repository.PermissionRepository? = null,
             healthMonitor: com.example.tools.intelligence.ToolCapabilityHealthMonitor? = null,
-            notificationCoordinator: com.example.scheduler.NotificationCoordinator? = null
+            notificationCoordinator: com.example.scheduler.NotificationCoordinator? = null,
+            observationProvider: com.example.agent.control.ObservationProvider? = null,
+            capabilityNegotiator: com.example.agent.control.CapabilityNegotiator? = null
         ): AgentOrchestrator {
             val planner = AgentPlanner(providerFactory, toolExecutionEngine, commandPlanner)
             val validator = AgentPlanValidator(toolExecutionEngine)
             val replanner = AgentReplanner(providerFactory, toolExecutionEngine, planner, validator)
+            val controller = if (observationProvider != null) {
+                com.example.agent.control.AgentExecutionController(
+                    observationProvider = observationProvider,
+                    motor = com.example.agent.control.NovaToolEngineMotor(toolExecutionEngine),
+                    capabilityNegotiator = capabilityNegotiator,
+                    onLedgerEvent = { taskId, eventType, message, detail ->
+                        agentRepository.appendEvent(
+                            AgentEventRecord(
+                                id = UUID.randomUUID().toString(),
+                                runId = taskId,
+                                eventType = eventType,
+                                message = SecretRedactor.redact(message),
+                                detail = detail?.let { SecretRedactor.redact(it) },
+                                timestamp = System.currentTimeMillis()
+                            )
+                        )
+                    }
+                )
+            } else null
             val loop = AgentExecutionLoop(
                 agentRepository = agentRepository,
                 toolExecutionEngine = toolExecutionEngine,
@@ -756,7 +788,8 @@ class AgentOrchestrator(
                     }
                 },
                 decisionEngine = decisionEngine,
-                notificationCoordinator = notificationCoordinator
+                notificationCoordinator = notificationCoordinator,
+                controlPlaneController = controller
             )
             return AgentOrchestrator(
                 agentRepository = agentRepository,
@@ -772,7 +805,8 @@ class AgentOrchestrator(
                 toolExecutionEngineRef = toolExecutionEngine,
                 healthMonitor = healthMonitor,
                 providerFactoryRef = providerFactory,
-                notificationCoordinator = notificationCoordinator
+                notificationCoordinator = notificationCoordinator,
+                controlPlaneController = controller
             )
         }
     }

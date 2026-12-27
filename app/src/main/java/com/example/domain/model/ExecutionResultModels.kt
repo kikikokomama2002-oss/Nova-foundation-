@@ -34,6 +34,7 @@ enum class ExecutionMethod(val label: String, val isPrivileged: Boolean = false)
                 lower.contains("shizuku") && (lower.contains("root") || lower.contains("uid 0")) -> SHIZUKU_ROOT
                 lower.contains("shizuku") && lower.contains("adb") -> SHIZUKU_ADB
                 lower.contains("shizuku") && lower.contains("binder") -> SHIZUKU_ADB
+                lower.contains("accessibility") -> ACCESSIBILITY_SERVICE
                 lower.contains("intent") -> INTENT_HANDOFF
                 lower.contains("saf") || lower.contains("documentprovider") -> SAF_PROVIDER
                 lower.contains("contentresolver") || lower.contains("content provider") -> CONTENT_PROVIDER

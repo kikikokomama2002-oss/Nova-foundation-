@@ -319,13 +319,37 @@ fun AgentRunCard(
                     }
                 }
 
+                val cpSteps = steps.filter {
+                    it.resultEvidence.containsKey("cp_verification_state") ||
+                        it.resultEvidence.containsKey("cp_observation_post")
+                }
+                if (cpSteps.isNotEmpty()) {
+                    Text(
+                        text = "Control Plane Lineage",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    cpSteps.takeLast(4).forEach { step ->
+                        val disp = step.resultEvidence["cp_dispatch_state"] ?: "-"
+                        val ver = step.resultEvidence["cp_verification_state"] ?: "-"
+                        val backend = step.resultEvidence["cp_backend"] ?: "-"
+                        val preObs = step.resultEvidence["cp_observation_pre"] ?: "-"
+                        val postObs = step.resultEvidence["cp_observation_post"] ?: "-"
+                        Text(
+                            text = "${step.stepId}: $backend • disp=$disp • ver=$ver • obs=$preObs→$postObs",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
                 if (events.isNotEmpty()) {
                     Text(
                         text = "Agent Timeline",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.secondary
                     )
-                    events.takeLast(8).reversed().forEach { ev ->
+                    events.takeLast(10).reversed().forEach { ev ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,

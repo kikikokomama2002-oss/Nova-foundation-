@@ -236,6 +236,30 @@ class NovaAppContainer(context: Context) {
         preferencesRepository = preferencesRepository
     )
 
+    val runtimeCapabilityNegotiator: com.example.agent.control.CapabilityNegotiator =
+        com.example.agent.control.NovaRuntimeCapabilityNegotiator(
+            uiAutomationBridge = accessibilityUiAutomationBridge,
+            shizukuManager = shizukuManager,
+            permissionRepository = permissionRepository
+        )
+
+    val controlPlaneObservationProvider: com.example.agent.control.ObservationProvider =
+        com.example.agent.control.ObservationProvider {
+            val driver = accessibilityUiAutomationBridge.currentDriver()
+            val dm = appContext.getSystemService(android.hardware.display.DisplayManager::class.java)
+            val rotation = dm?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.rotation
+                ?: android.view.Surface.ROTATION_0
+            val metrics = appContext.resources.displayMetrics
+            val snap = runCatching { driver?.captureScreen() }.getOrNull()
+            com.example.agent.control.AndroidAgentObservation.fromUiSnapshot(
+                snapshot = snap,
+                screenWidth = metrics.widthPixels,
+                screenHeight = metrics.heightPixels,
+                displayRotation = rotation,
+                capabilitySummary = accessibilityUiAutomationBridge.statusSummary
+            )
+        }
+
     val agentOrchestrator: AgentOrchestrator = AgentOrchestrator.createDefault(
         agentRepository = agentRepository,
         providerFactory = aiProviderFactory,
@@ -248,7 +272,9 @@ class NovaAppContainer(context: Context) {
         decisionEngine = decisionEngine,
         permissionRepository = permissionRepository,
         healthMonitor = toolHealthMonitor,
-        notificationCoordinator = notificationCoordinator
+        notificationCoordinator = notificationCoordinator,
+        observationProvider = controlPlaneObservationProvider,
+        capabilityNegotiator = runtimeCapabilityNegotiator
     )
 
     val scheduledTaskRepository: ScheduledTaskRepository = RoomScheduledTaskRepository(
