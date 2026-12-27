@@ -34,6 +34,16 @@ class RoomScheduledTaskRepository(
     override suspend fun upsertScheduledTask(task: ScheduledTask) =
         taskDao.upsert(task.toEntity())
 
+    override suspend fun tryMarkRunning(
+        id: String,
+        expectedStatus: ScheduledTaskStatus,
+        startedAt: Long
+    ): Boolean = taskDao.tryTransitionToRunning(id, expectedStatus.name, startedAt) > 0
+
+    override suspend fun updateWorkRequestId(id: String, workRequestId: String) {
+        taskDao.updateWorkRequestId(id, workRequestId)
+    }
+
     override suspend fun deleteScheduledTask(id: String) =
         taskDao.deleteById(id)
 

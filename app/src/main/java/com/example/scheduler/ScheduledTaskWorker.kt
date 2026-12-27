@@ -23,7 +23,9 @@ class ScheduledTaskWorker(
 
         return when (val outcome = coordinator.executeScheduledTask(taskId, triggeredByWorker = true)) {
             is BackgroundExecutionOutcome.Succeeded,
-            is BackgroundExecutionOutcome.AwaitingApproval -> Result.success()
+            is BackgroundExecutionOutcome.AwaitingApproval,
+            is BackgroundExecutionOutcome.Paused -> Result.success()
+            is BackgroundExecutionOutcome.StillRunning -> Result.retry()
             is BackgroundExecutionOutcome.Skipped ->
                 if (outcome.retryLater) Result.retry() else Result.success()
             is BackgroundExecutionOutcome.Failed ->

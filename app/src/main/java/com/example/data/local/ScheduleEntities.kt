@@ -87,6 +87,15 @@ interface ScheduledTaskDao {
     @Upsert
     suspend fun upsert(entity: ScheduledTaskEntity)
 
+    @Query(
+        "UPDATE scheduled_tasks SET status = 'RUNNING', lastError = NULL, updatedAt = :startedAt " +
+            "WHERE id = :id AND status = :expectedStatus AND status != 'RUNNING'"
+    )
+    suspend fun tryTransitionToRunning(id: String, expectedStatus: String, startedAt: Long): Int
+
+    @Query("UPDATE scheduled_tasks SET workRequestId = :workRequestId WHERE id = :id")
+    suspend fun updateWorkRequestId(id: String, workRequestId: String): Int
+
     @Query("DELETE FROM scheduled_tasks WHERE id = :id")
     suspend fun deleteById(id: String)
 

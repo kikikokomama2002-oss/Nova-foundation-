@@ -49,6 +49,10 @@ class TaskTriggerEngine(
                 if (triggeredByWorker) {
                     return TriggerEvaluation.SkipStatus("Schedule is waiting for user approval.")
                 }
+            ScheduledTaskStatus.NEEDS_RECOVERY ->
+                if (triggeredByWorker) {
+                    return TriggerEvaluation.SkipStatus("Schedule needs recovery review before running again.")
+                }
             ScheduledTaskStatus.RUNNING ->
                 return TriggerEvaluation.SkipDuplicate("Schedule is already running.")
             ScheduledTaskStatus.COMPLETED ->

@@ -108,13 +108,19 @@ class AgentScheduleManager(
             updatedAt = now
         )
 
+        scheduledTaskRepository.upsertScheduledTask(task)
+
+        var enqueuedReqId: String? = null
         val enqueued = if (bgEnabled) {
             enqueueWork(task, replaceExisting = true) { reqId ->
-                task = task.copy(workRequestId = reqId)
+                enqueuedReqId = reqId
             }
         } else false
 
-        scheduledTaskRepository.upsertScheduledTask(task)
+        if (enqueuedReqId != null) {
+            scheduledTaskRepository.updateWorkRequestId(task.id, enqueuedReqId)
+            task = task.copy(workRequestId = enqueuedReqId)
+        }
         activityRepository.log(
             ActivityLog(
                 id = UUID.randomUUID().toString(),
@@ -178,12 +184,17 @@ class AgentScheduleManager(
             lastError = if (bgEnabled) null else "Enable background automation in Settings to run automatically.",
             updatedAt = now
         )
+        scheduledTaskRepository.upsertScheduledTask(resumed)
+        var enqueuedReqId: String? = null
         if (bgEnabled) {
             enqueueWork(resumed, replaceExisting = true) { reqId ->
-                resumed = resumed.copy(workRequestId = reqId)
+                enqueuedReqId = reqId
             }
         }
-        scheduledTaskRepository.upsertScheduledTask(resumed)
+        if (enqueuedReqId != null) {
+            scheduledTaskRepository.updateWorkRequestId(resumed.id, enqueuedReqId)
+            resumed = resumed.copy(workRequestId = enqueuedReqId)
+        }
         return resumed
     }
 

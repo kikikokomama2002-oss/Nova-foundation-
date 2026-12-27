@@ -17,6 +17,7 @@ import com.example.domain.model.NovaTask
 import com.example.domain.model.ReliabilitySnapshot
 import com.example.domain.model.ScheduledTask
 import com.example.domain.model.ScheduledTaskExecutionRecord
+import com.example.domain.model.ScheduledTaskStatus
 import com.example.domain.model.SystemPermissionState
 import com.example.domain.model.TaskStatus
 import com.example.domain.model.ToolDefinition
@@ -195,6 +196,28 @@ interface ScheduledTaskRepository {
     suspend fun getScheduledTask(id: String): ScheduledTask?
     suspend fun findActiveByDedupKey(dedupKey: String): ScheduledTask?
     suspend fun upsertScheduledTask(task: ScheduledTask)
+    suspend fun tryMarkRunning(
+        id: String,
+        expectedStatus: ScheduledTaskStatus,
+        startedAt: Long
+    ): Boolean {
+        val current = getScheduledTask(id) ?: return false
+        if (current.status != expectedStatus || current.status == ScheduledTaskStatus.RUNNING) {
+            return false
+        }
+        upsertScheduledTask(
+            current.copy(
+                status = ScheduledTaskStatus.RUNNING,
+                lastError = null,
+                updatedAt = startedAt
+            )
+        )
+        return true
+    }
+    suspend fun updateWorkRequestId(id: String, workRequestId: String) {
+        val current = getScheduledTask(id) ?: return
+        upsertScheduledTask(current.copy(workRequestId = workRequestId))
+    }
     suspend fun deleteScheduledTask(id: String)
     fun observeExecutions(limit: Int = 50): Flow<List<ScheduledTaskExecutionRecord>>
     fun observeExecutionsForTask(taskId: String): Flow<List<ScheduledTaskExecutionRecord>>

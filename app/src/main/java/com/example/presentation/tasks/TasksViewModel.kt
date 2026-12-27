@@ -889,6 +889,10 @@ class TasksViewModel(
                         feedbackFlow.value = "Executed \"${outcome.task.title}\"."
                     is BackgroundExecutionOutcome.AwaitingApproval ->
                         feedbackFlow.value = "Paused for approval — review in Agent Runs."
+                    is BackgroundExecutionOutcome.Paused ->
+                        feedbackFlow.value = "Schedule paused — review details before resuming."
+                    is BackgroundExecutionOutcome.StillRunning ->
+                        feedbackFlow.value = outcome.reason
                     is BackgroundExecutionOutcome.Skipped ->
                         feedbackFlow.value = outcome.reason
                     is BackgroundExecutionOutcome.Failed ->

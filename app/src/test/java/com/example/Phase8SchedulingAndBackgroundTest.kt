@@ -6,12 +6,16 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.SupportSQLiteOpenHelper
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import android.util.Log
+import androidx.work.Configuration
 import androidx.work.ListenableWorker
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.TestListenableWorkerBuilder
 import androidx.work.testing.WorkManagerTestInitHelper
 import androidx.work.workDataOf
+import java.util.concurrent.Executor
 import com.example.agent.AgentExecutionLoop
 import com.example.agent.AgentOrchestrator
 import com.example.agent.AgentPlanValidator
@@ -64,9 +68,23 @@ import com.example.tools.DefaultToolPermissionManager
 import com.example.tools.DeviceDiagnosticsTool
 import com.example.tools.SystemSettingsTool
 import com.example.tools.ToolExecutionEngine
+import com.example.domain.model.AgentVerificationStatus
+import com.example.domain.model.ToolCategory
+import com.example.domain.model.ToolDefinition
+import com.example.domain.model.ToolErrorType
+import com.example.domain.model.ToolExecutionContext
+import com.example.domain.model.ToolImplementationStatus
+import com.example.domain.model.ToolRiskLevel
+import com.example.domain.repository.AgentRepository
+import com.example.domain.tool.ToolHandler
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -96,11 +114,21 @@ class Phase8SchedulingAndBackgroundTest {
     private lateinit var coordinator: BackgroundExecutionCoordinator
     private lateinit var scheduleManager: AgentScheduleManager
     private lateinit var recoveryManager: ScheduledTaskRecoveryManager
+    private lateinit var memRepo: RoomMemoryRepository
+    private lateinit var convRepo: RoomConversationRepository
+    private lateinit var notifBridge: NotificationBridge
+    private lateinit var uiBridge: UiAutomationBridge
+    private lateinit var shizukuBridge: ShizukuBridge
 
     @Before
     fun setUp() {
         ctx = ApplicationProvider.getApplicationContext()
-        WorkManagerTestInitHelper.initializeTestWorkManager(ctx)
+        val wmConfig = Configuration.Builder()
+            .setMinimumLoggingLevel(Log.DEBUG)
+            .setTaskExecutor(SynchronousExecutor())
+            .setExecutor(Executor { /* tests drive ScheduledTaskWorker explicitly to avoid background races */ })
+            .build()
+        WorkManagerTestInitHelper.initializeTestWorkManager(ctx, wmConfig)
 
         db = Room.inMemoryDatabaseBuilder(ctx, NovaDatabase::class.java)
             .allowMainThreadQueries()
@@ -157,7 +185,7 @@ class Phase8SchedulingAndBackgroundTest {
         }
 
         postedAlerts = mutableListOf()
-        val notifBridge = object : NotificationBridge {
+        notifBridge = object : NotificationBridge {
             override val isListenerDeclared = false
             override val isListenerConnected = false
             override val canPostLocalNotifications = true
@@ -176,7 +204,7 @@ class Phase8SchedulingAndBackgroundTest {
                 emptyList<NotificationRecord>()
         }
 
-        val uiBridge = object : UiAutomationBridge {
+        uiBridge = object : UiAutomationBridge {
             override val isServiceDeclared = false
             override val isServiceConnected = false
             override val statusSummary = "Compliant"
@@ -185,7 +213,7 @@ class Phase8SchedulingAndBackgroundTest {
                 ToolResult("ui_automation", false, "Unavailable")
         }
 
-        val shizukuBridge = object : ShizukuBridge {
+        shizukuBridge = object : ShizukuBridge {
             override val isInstalled = false
             override val isBinderAvailable = false
             override val isAuthorized = false
@@ -194,8 +222,8 @@ class Phase8SchedulingAndBackgroundTest {
         }
 
         activityRepo = RoomActivityRepository(db.activityLogDao())
-        val convRepo = RoomConversationRepository(db.conversationDao(), db.messageDao())
-        val memRepo = RoomMemoryRepository(db.memoryDao())
+        convRepo = RoomConversationRepository(db.conversationDao(), db.messageDao())
+        memRepo = RoomMemoryRepository(db.memoryDao())
         agentRepo = RoomAgentRepository(db.agentRunDao(), db.agentStepDao(), db.agentEventDao())
         scheduleRepo = RoomScheduledTaskRepository(db.scheduledTaskDao(), db.scheduledTaskExecutionDao())
 
@@ -540,5 +568,409 @@ class Phase8SchedulingAndBackgroundTest {
         }
         migratedDb.close()
         ctx.deleteDatabase(dbName)
+    }
+
+    private fun buildTestCoordinator(
+        customToolHandler: ToolHandler,
+        agentRepositoryOverride: AgentRepository = agentRepo
+    ): BackgroundExecutionCoordinator {
+        val customEngine = ToolExecutionEngine(
+            handlers = listOf(customToolHandler),
+            permissionManager = DefaultToolPermissionManager(permRepo),
+            activityRepository = activityRepo
+        )
+        val customPlanner = CommandPlanner(customEngine)
+        val customOrchestrator = AgentOrchestrator.createDefault(
+            agentRepository = agentRepositoryOverride,
+            providerFactory = AiProviderFactory(),
+            toolExecutionEngine = customEngine,
+            commandPlanner = customPlanner,
+            memoryRepository = memRepo,
+            conversationRepository = convRepo,
+            activityRepository = activityRepo,
+            permissionRepository = permRepo
+        )
+        return BackgroundExecutionCoordinator(
+            scheduledTaskRepository = scheduleRepo,
+            agentOrchestrator = customOrchestrator,
+            preferencesRepository = prefsRepo,
+            credentialRepository = credRepo,
+            activityRepository = activityRepo,
+            triggerEngine = TaskTriggerEngine(ctx),
+            notificationCoordinator = NotificationCoordinator(notifBridge, prefsRepo)
+        )
+    }
+
+    private fun diagnosticsToolHandler(
+        onExecute: suspend (Map<String, String>, ToolExecutionContext) -> ToolResult
+    ): ToolHandler = object : ToolHandler {
+        override val definition = ToolDefinition(
+            id = DeviceDiagnosticsTool.TOOL_ID,
+            name = "Device Diagnostics",
+            category = ToolCategory.DEVICE_INFORMATION,
+            description = "Test diagnostics handler",
+            status = ToolImplementationStatus.OPERATIONAL,
+            requiredPermissionIds = emptyList(),
+            requiresUserConfirmation = false,
+            riskLevel = ToolRiskLevel.LOW
+        )
+
+        override suspend fun execute(
+            parameters: Map<String, String>,
+            context: ToolExecutionContext
+        ): ToolResult = onExecute(parameters, context)
+    }
+
+    @Test
+    fun concurrentWorkerCannotReportSuccessWhileTaskIsRunningAndNeverDuplicatesCompletion() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var executions = 0
+        val gatedCoordinator = buildTestCoordinator(
+            diagnosticsToolHandler { _, _ ->
+                executions += 1
+                started.complete(Unit)
+                release.await()
+                ToolResult(
+                    toolId = DeviceDiagnosticsTool.TOOL_ID,
+                    success = true,
+                    summary = "Battery 85% OK",
+                    data = mapOf("battery_percent" to "85", "verified" to "true")
+                )
+            }
+        )
+        ScheduledTaskWorker.coordinatorOverride = gatedCoordinator
+
+        val created = scheduleManager.scheduleTask(
+            title = "Concurrent Battery Check",
+            goalOrCommand = "Check battery diagnostics",
+            triggerType = ScheduledTriggerType.ONE_TIME,
+            initialDelayMinutes = 0L,
+            requiresApprovalBeforeExecution = false
+        )
+
+        val worker1Deferred = async(Dispatchers.Default) {
+            TestListenableWorkerBuilder<ScheduledTaskWorker>(ctx)
+                .setInputData(workDataOf(ScheduledTaskWorker.KEY_SCHEDULED_TASK_ID to created.task.id))
+                .build()
+                .doWork()
+        }
+
+        withTimeout(5_000L) { started.await() }
+        assertEquals(ScheduledTaskStatus.RUNNING, scheduleRepo.getScheduledTask(created.task.id)!!.status)
+        assertTrue(postedAlerts.none { it.first.contains("Schedule Complete") })
+
+        val worker2Result = TestListenableWorkerBuilder<ScheduledTaskWorker>(ctx)
+            .setInputData(workDataOf(ScheduledTaskWorker.KEY_SCHEDULED_TASK_ID to created.task.id))
+            .build()
+            .doWork()
+        assertEquals(ListenableWorker.Result.retry(), worker2Result)
+        assertEquals(ScheduledTaskStatus.RUNNING, scheduleRepo.getScheduledTask(created.task.id)!!.status)
+        assertTrue(postedAlerts.none { it.first.contains("Schedule Complete") })
+
+        release.complete(Unit)
+        val worker1Result = withTimeout(5_000L) { worker1Deferred.await() }
+        assertEquals(ListenableWorker.Result.success(), worker1Result)
+        assertEquals(1, executions)
+
+        val saved = scheduleRepo.getScheduledTask(created.task.id)!!
+        assertEquals(ScheduledTaskStatus.COMPLETED, saved.status)
+        assertEquals(1, saved.runCount)
+        assertNotNull(saved.lastAgentRunId)
+
+        val history = scheduleRepo.getRecentExecutionsSnapshot(10)
+        assertEquals(1, history.size)
+        assertEquals(ScheduledExecutionStatus.SUCCEEDED, history.first().status)
+        assertEquals(saved.lastAgentRunId, history.first().agentRunId)
+        assertEquals(1, postedAlerts.count { it.first.contains("Schedule Complete") })
+    }
+
+    @Test
+    fun workerReturnsRetryWhenUnderlyingAgentRunRemainsRunning() = runBlocking {
+        val task = scheduleManager.scheduleTask(
+            title = "Still Running Check",
+            goalOrCommand = "Check battery diagnostics",
+            triggerType = ScheduledTriggerType.ONE_TIME,
+            requiresApprovalBeforeExecution = false
+        ).task
+        val stuckRunId = "run-stuck-running"
+        val customEngine = ToolExecutionEngine(
+            handlers = listOf(
+                diagnosticsToolHandler { _, _ ->
+                    ToolResult(DeviceDiagnosticsTool.TOOL_ID, true, "ok", mapOf("verified" to "true"))
+                }
+            ),
+            permissionManager = DefaultToolPermissionManager(permRepo),
+            activityRepository = activityRepo
+        )
+        var capturedRunId: String? = null
+        var getRunCalls = 0
+        val stuckOrchestrator = AgentOrchestrator.createDefault(
+            agentRepository = object : AgentRepository by agentRepo {
+                override suspend fun getRun(runId: String): AgentRun? {
+                    val existing = agentRepo.getRun(runId) ?: return null
+                    if (existing.state == AgentTaskState.PLAN_READY) {
+                        capturedRunId = runId
+                        getRunCalls += 1
+                        return if (getRunCalls == 1) {
+                            // VERIFYING -> RUNNING is rejected by AgentStateManager.
+                            existing.copy(state = AgentTaskState.VERIFYING)
+                        } else {
+                            // Simulate the fallback lookup returning a still-RUNNING AgentRun.
+                            existing.copy(state = AgentTaskState.RUNNING)
+                        }
+                    }
+                    return existing
+                }
+            },
+            providerFactory = AiProviderFactory(),
+            toolExecutionEngine = customEngine,
+            commandPlanner = CommandPlanner(customEngine),
+            memoryRepository = memRepo,
+            conversationRepository = convRepo,
+            activityRepository = activityRepo,
+            permissionRepository = permRepo
+        )
+        val stuckCoordinator = BackgroundExecutionCoordinator(
+            scheduledTaskRepository = scheduleRepo,
+            agentOrchestrator = stuckOrchestrator,
+            preferencesRepository = prefsRepo,
+            credentialRepository = credRepo,
+            activityRepository = activityRepo,
+            triggerEngine = TaskTriggerEngine(ctx),
+            notificationCoordinator = NotificationCoordinator(notifBridge, prefsRepo)
+        )
+        ScheduledTaskWorker.coordinatorOverride = stuckCoordinator
+
+        // 1. Underlying AgentRun remains RUNNING after startGoal -> worker must return Retry, never Success.
+        val firstWorkerResult = TestListenableWorkerBuilder<ScheduledTaskWorker>(ctx)
+            .setInputData(workDataOf(ScheduledTaskWorker.KEY_SCHEDULED_TASK_ID to task.id))
+            .build()
+            .doWork()
+        assertEquals(ListenableWorker.Result.retry(), firstWorkerResult)
+
+        val savedAfterFirst = scheduleRepo.getScheduledTask(task.id)!!
+        assertEquals(ScheduledTaskStatus.RUNNING, savedAfterFirst.status)
+        assertNotNull(capturedRunId)
+        assertEquals(capturedRunId, savedAfterFirst.lastAgentRunId)
+        assertEquals(0, savedAfterFirst.runCount)
+        assertTrue(scheduleRepo.getRecentExecutionsSnapshot(10).isEmpty())
+        assertTrue(postedAlerts.none { it.first.contains("Schedule Complete") })
+
+        // 2. Subsequent invocation while task is still RUNNING must return StillRunning / Retry.
+        val direct = stuckCoordinator.executeScheduledTask(task.id, triggeredByWorker = true)
+        assertTrue(direct is BackgroundExecutionOutcome.StillRunning)
+        val secondWorkerResult = TestListenableWorkerBuilder<ScheduledTaskWorker>(ctx)
+            .setInputData(workDataOf(ScheduledTaskWorker.KEY_SCHEDULED_TASK_ID to task.id))
+            .build()
+            .doWork()
+        assertEquals(ListenableWorker.Result.retry(), secondWorkerResult)
+        assertEquals(ScheduledTaskStatus.RUNNING, scheduleRepo.getScheduledTask(task.id)!!.status)
+        assertTrue(postedAlerts.none { it.first.contains("Schedule Complete") })
+    }
+
+    @Test
+    fun partialUnverifiedAndFailedRunsNeverMarkCompletedOrPostCompletionNotification() = runBlocking {
+        // 1. Unverified tool output -> PARTIALLY_COMPLETED -> NEEDS_RECOVERY + FAILED history
+        val partialCoordinator = buildTestCoordinator(
+            diagnosticsToolHandler { _, _ ->
+                ToolResult(
+                    toolId = DeviceDiagnosticsTool.TOOL_ID,
+                    success = true,
+                    summary = "Unverified output",
+                    data = mapOf("verified" to "false")
+                )
+            }
+        )
+        ScheduledTaskWorker.coordinatorOverride = partialCoordinator
+        val partialTask = scheduleManager.scheduleTask(
+            title = "Partial Diagnostics",
+            goalOrCommand = "Check battery diagnostics",
+            triggerType = ScheduledTriggerType.ONE_TIME,
+            requiresApprovalBeforeExecution = false
+        ).task
+        val partialResult = TestListenableWorkerBuilder<ScheduledTaskWorker>(ctx)
+            .setInputData(workDataOf(ScheduledTaskWorker.KEY_SCHEDULED_TASK_ID to partialTask.id))
+            .build()
+            .doWork()
+        assertEquals(ListenableWorker.Result.failure(), partialResult)
+
+        val savedPartial = scheduleRepo.getScheduledTask(partialTask.id)!!
+        assertEquals(ScheduledTaskStatus.NEEDS_RECOVERY, savedPartial.status)
+        assertEquals(1, savedPartial.runCount)
+        assertEquals(1, savedPartial.failureCount)
+        assertNotNull(savedPartial.lastAgentRunId)
+        val partialHistory = scheduleRepo.getRecentExecutionsSnapshot(10)
+            .filter { it.scheduledTaskId == partialTask.id }
+        assertEquals(1, partialHistory.size)
+        assertEquals(ScheduledExecutionStatus.FAILED, partialHistory.first().status)
+        assertEquals(savedPartial.lastAgentRunId, partialHistory.first().agentRunId)
+        assertTrue(postedAlerts.none { it.first.contains("Schedule Complete") })
+        assertTrue(postedAlerts.any { it.first.contains("Schedule Issue") })
+
+        // 2. Hard failure -> FAILED + FAILED history
+        postedAlerts.clear()
+        val failingCoordinator = buildTestCoordinator(
+            diagnosticsToolHandler { _, _ ->
+                ToolResult(
+                    toolId = DeviceDiagnosticsTool.TOOL_ID,
+                    success = false,
+                    summary = "Battery service unavailable",
+                    errorType = ToolErrorType.EXECUTION_FAILED,
+                    errorMessage = "Sensor failed"
+                )
+            }
+        )
+        ScheduledTaskWorker.coordinatorOverride = failingCoordinator
+        val failedTask = scheduleManager.scheduleTask(
+            title = "Failed Diagnostics",
+            goalOrCommand = "Check battery diagnostics",
+            triggerType = ScheduledTriggerType.ONE_TIME,
+            requiresApprovalBeforeExecution = false
+        ).task
+        val failedResult = TestListenableWorkerBuilder<ScheduledTaskWorker>(ctx)
+            .setInputData(workDataOf(ScheduledTaskWorker.KEY_SCHEDULED_TASK_ID to failedTask.id))
+            .build()
+            .doWork()
+        assertEquals(ListenableWorker.Result.failure(), failedResult)
+
+        val savedFailed = scheduleRepo.getScheduledTask(failedTask.id)!!
+        assertEquals(ScheduledTaskStatus.FAILED, savedFailed.status)
+        assertEquals(1, savedFailed.runCount)
+        assertEquals(1, savedFailed.failureCount)
+        assertNotNull(savedFailed.lastAgentRunId)
+        val failedHistory = scheduleRepo.getRecentExecutionsSnapshot(10)
+            .filter { it.scheduledTaskId == failedTask.id }
+        assertEquals(1, failedHistory.size)
+        assertEquals(ScheduledExecutionStatus.FAILED, failedHistory.first().status)
+        assertEquals(savedFailed.lastAgentRunId, failedHistory.first().agentRunId)
+        assertTrue(postedAlerts.none { it.first.contains("Schedule Complete") })
+        assertTrue(postedAlerts.any { it.first.contains("Schedule Issue") })
+
+        // 3. Blocked on permission -> PAUSED + PAUSED history (no completion alert)
+        postedAlerts.clear()
+        val blockedCoordinator = buildTestCoordinator(
+            diagnosticsToolHandler { _, _ ->
+                ToolResult(
+                    toolId = DeviceDiagnosticsTool.TOOL_ID,
+                    success = false,
+                    summary = "Permission required",
+                    errorType = ToolErrorType.PERMISSION_DENIED,
+                    errorMessage = "Missing permission"
+                )
+            }
+        )
+        val blockedTask = scheduleManager.scheduleTask(
+            title = "Blocked Diagnostics",
+            goalOrCommand = "Check battery diagnostics",
+            triggerType = ScheduledTriggerType.ONE_TIME,
+            requiresApprovalBeforeExecution = false
+        ).task
+        val blockedOutcome = blockedCoordinator.executeScheduledTask(blockedTask.id, triggeredByWorker = true)
+        assertTrue(blockedOutcome is BackgroundExecutionOutcome.Paused)
+
+        val savedBlocked = scheduleRepo.getScheduledTask(blockedTask.id)!!
+        assertEquals(ScheduledTaskStatus.PAUSED, savedBlocked.status)
+        assertEquals(1, savedBlocked.runCount)
+        assertNotNull(savedBlocked.lastAgentRunId)
+        val blockedHistory = scheduleRepo.getRecentExecutionsSnapshot(10)
+            .filter { it.scheduledTaskId == blockedTask.id }
+        assertEquals(1, blockedHistory.size)
+        assertEquals(ScheduledExecutionStatus.PAUSED, blockedHistory.first().status)
+        assertTrue(postedAlerts.none { it.first.contains("Schedule Complete") })
+    }
+
+    @Test
+    fun approvalRequiredScheduleNeverMarksCompletedOrPostsCompletionNotification() = runBlocking {
+        val created = scheduleManager.scheduleTask(
+            title = "Approval Gated Diagnostics",
+            goalOrCommand = "Check battery diagnostics",
+            triggerType = ScheduledTriggerType.ONE_TIME,
+            requiresApprovalBeforeExecution = true
+        )
+
+        val workerResult = TestListenableWorkerBuilder<ScheduledTaskWorker>(ctx)
+            .setInputData(workDataOf(ScheduledTaskWorker.KEY_SCHEDULED_TASK_ID to created.task.id))
+            .build()
+            .doWork()
+        assertEquals(ListenableWorker.Result.success(), workerResult)
+
+        val saved = scheduleRepo.getScheduledTask(created.task.id)!!
+        assertEquals(ScheduledTaskStatus.AWAITING_APPROVAL, saved.status)
+        assertEquals(1, saved.runCount)
+        assertNotNull(saved.lastAgentRunId)
+
+        val history = scheduleRepo.getRecentExecutionsSnapshot(10)
+            .filter { it.scheduledTaskId == created.task.id }
+        assertEquals(1, history.size)
+        assertEquals(ScheduledExecutionStatus.AWAITING_APPROVAL, history.first().status)
+        assertEquals(saved.lastAgentRunId, history.first().agentRunId)
+        assertTrue(postedAlerts.any { it.first.contains("Approval Needed") })
+        assertTrue(postedAlerts.none { it.first.contains("Schedule Complete") })
+    }
+
+    @Test
+    fun cancellationLeavesTaskInNeedsRecoveryAndPropagatesCancellationException() = runBlocking {
+        val cancellingRepo = object : AgentRepository by agentRepo {
+            override suspend fun upsertRun(run: AgentRun) {
+                if (run.state == AgentTaskState.RUNNING) {
+                    throw CancellationException("Worker cancelled mid-flight")
+                }
+                agentRepo.upsertRun(run)
+            }
+        }
+        val cancellingCoordinator = buildTestCoordinator(
+            customToolHandler = diagnosticsToolHandler { _, _ ->
+                ToolResult(DeviceDiagnosticsTool.TOOL_ID, true, "ok", mapOf("verified" to "true"))
+            },
+            agentRepositoryOverride = cancellingRepo
+        )
+        val task = scheduleManager.scheduleTask(
+            title = "Cancellable Diagnostics",
+            goalOrCommand = "Check battery diagnostics",
+            triggerType = ScheduledTriggerType.ONE_TIME,
+            requiresApprovalBeforeExecution = false
+        ).task
+
+        var propagated = false
+        try {
+            cancellingCoordinator.executeScheduledTask(task.id, triggeredByWorker = true)
+        } catch (_: CancellationException) {
+            propagated = true
+        }
+        assertTrue(propagated)
+
+        val saved = scheduleRepo.getScheduledTask(task.id)!!
+        assertEquals(ScheduledTaskStatus.NEEDS_RECOVERY, saved.status)
+        val history = scheduleRepo.getRecentExecutionsSnapshot(10)
+            .filter { it.scheduledTaskId == task.id }
+        assertEquals(1, history.size)
+        assertEquals(ScheduledExecutionStatus.CANCELLED, history.first().status)
+        assertTrue(postedAlerts.none { it.first.contains("Schedule Complete") })
+
+        // WorkManager must skip NEEDS_RECOVERY tasks until reviewed.
+        val skipped = cancellingCoordinator.executeScheduledTask(task.id, triggeredByWorker = true)
+        assertTrue(skipped is BackgroundExecutionOutcome.Skipped)
+    }
+
+    @Test
+    fun scheduleManagerPersistsBeforeEnqueueingAndPreservesConcurrentStatus() = runBlocking {
+        val created = scheduleManager.scheduleTask(
+            title = "Persist Order Check",
+            goalOrCommand = "Check battery diagnostics",
+            triggerType = ScheduledTriggerType.ONE_TIME,
+            initialDelayMinutes = 0L,
+            requiresApprovalBeforeExecution = false
+        )
+        val persisted = scheduleRepo.getScheduledTask(created.task.id)
+        assertNotNull(persisted)
+        assertEquals(created.task.workRequestId, persisted!!.workRequestId)
+
+        // Targeted workRequestId update must not overwrite COMPLETED status.
+        scheduleRepo.upsertScheduledTask(persisted.copy(status = ScheduledTaskStatus.COMPLETED))
+        scheduleRepo.updateWorkRequestId(persisted.id, "updated-req-id")
+        val afterUpdate = scheduleRepo.getScheduledTask(persisted.id)!!
+        assertEquals(ScheduledTaskStatus.COMPLETED, afterUpdate.status)
+        assertEquals("updated-req-id", afterUpdate.workRequestId)
     }
 }
