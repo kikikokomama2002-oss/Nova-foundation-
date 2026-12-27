@@ -918,6 +918,8 @@ class ChatViewModel(
         val action = toolActionsFlow.value.find { it.callId == callId } ?: return
         val convId = activeConversationIdFlow.value ?: return
         if (action.state != ChatToolActionState.AWAITING_APPROVAL) return
+        val engine = toolExecutionEngine ?: return
+        val fingerprint = engine.canonicalApprovalFingerprint(action.toolId, action.arguments)
 
         viewModelScope.launch {
             val redact = preferencesRepository.preferencesFlow.first().privacyRedactLogs
@@ -928,7 +930,9 @@ class ChatViewModel(
                 arguments = action.arguments,
                 userConfirmed = true,
                 privacyRedactLogs = redact,
-                followUpRound = 1
+                followUpRound = 1,
+                approvedFingerprint = fingerprint,
+                sourceTag = "CHAT_MANUAL_TOOL"
             )
         }
     }
@@ -948,7 +952,9 @@ class ChatViewModel(
         arguments: Map<String, String>,
         userConfirmed: Boolean,
         privacyRedactLogs: Boolean,
-        followUpRound: Int
+        followUpRound: Int,
+        approvedFingerprint: String? = null,
+        sourceTag: String = "CHAT_MANUAL_TOOL"
     ) {
         val engine = toolExecutionEngine ?: return
         toolActionsFlow.value = toolActionsFlow.value.map { action ->
@@ -963,21 +969,33 @@ class ChatViewModel(
                 userConfirmed = userConfirmed,
                 context = ToolExecutionContext(
                     conversationId = conversationId,
-                    source = "CHAT_TOOL_CALL",
+                    source = sourceTag,
                     userConfirmed = userConfirmed,
-                    privacyRedactLogs = privacyRedactLogs
+                    privacyRedactLogs = privacyRedactLogs,
+                    approvedActionFingerprint = approvedFingerprint
                 )
             )
         )
 
         val (newState, summary, detail) = when (result) {
-            is ToolExecutionResult.Succeeded -> Triple(
-                ChatToolActionState.SUCCEEDED,
-                result.summary,
-                result.output.filterKeys { !it.startsWith("_") }.entries.take(6)
-                    .joinToString(" • ") { "${it.key}=${it.value}" }
-                    .ifBlank { null }
-            )
+            is ToolExecutionResult.Succeeded -> {
+                val requiresUser =
+                    result.output[com.example.domain.model.ExecutionMethod.REQUIRES_USER_INTERACTION_KEY]
+                        ?.equals("true", ignoreCase = true) == true
+                val verifiedFlag = result.output["verified"]?.lowercase()
+                val prefix = when {
+                    requiresUser -> "[Action pending your confirmation] "
+                    verifiedFlag == "false" -> "[Unverified] "
+                    else -> ""
+                }
+                Triple(
+                    ChatToolActionState.SUCCEEDED,
+                    "$prefix${result.summary}",
+                    result.output.filterKeys { !it.startsWith("_") }.entries.take(6)
+                        .joinToString(" • ") { "${it.key}=${it.value}" }
+                        .ifBlank { null }
+                )
+            }
             is ToolExecutionResult.NeedsConfirmation -> Triple(
                 ChatToolActionState.AWAITING_APPROVAL,
                 "Approval required",

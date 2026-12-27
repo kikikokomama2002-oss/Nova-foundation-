@@ -73,8 +73,33 @@ class AgentPlanValidator(
             val sanitizedArgs = when (val argCheck = toolValidator.validate(def, step.arguments)) {
                 is ToolValidationResult.Valid -> argCheck.sanitizedParameters
                 is ToolValidationResult.Invalid -> {
-                    errors.add("Step \"$cleanId\" (${def.id}) invalid arguments: ${argCheck.reason}")
+                    val schemaHint = def.parameters.joinToString(", ") { p ->
+                        val enums = if (p.enumValues.isNotEmpty()) " enum=${p.enumValues}" else ""
+                        "${p.name}:${p.type.jsonType}${if (p.required) "*" else ""}$enums"
+                    }
+                    errors.add(
+                        "Step \"$cleanId\" (${def.id}) invalid arguments: ${argCheck.reason} | expected=[$schemaHint]"
+                    )
                     step.arguments
+                }
+            }
+
+            if (def.id == com.example.automation.CrossAppWorkflowTool.TOOL_ID) {
+                val rawStepsJson = sanitizedArgs["automation_steps_json"]
+                if (!rawStepsJson.isNullOrBlank()) {
+                    val nestedCheck = com.example.automation.CrossAppWorkflowTool.validateAutomationStepsJson(rawStepsJson)
+                    nestedCheck.onFailure { ex ->
+                        errors.add(
+                            "Step \"$cleanId\" (${def.id}) invalid automation_steps_json: ${ex.message}"
+                        )
+                    }
+                }
+                if (sanitizedArgs["accessibility_only"]?.equals("true", ignoreCase = true) == true &&
+                    rawStepsJson.isNullOrBlank()
+                ) {
+                    errors.add(
+                        "Step \"$cleanId\" (${def.id}) invalid arguments: accessibility_only=true requires non-empty automation_steps_json."
+                    )
                 }
             }
 

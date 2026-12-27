@@ -251,79 +251,82 @@ class CrossAppWorkflowTool(
         return CrossAppCapability.entries.firstOrNull { it.name == normalized }
     }
 
-    internal fun parseAutomationSteps(rawJson: String?): Result<List<UiAutomationStepSpec>> = runCatching {
-        if (rawJson.isNullOrBlank()) return@runCatching emptyList()
-        val array = org.json.JSONArray(rawJson)
-        require(array.length() <= MAX_AUTOMATION_STEPS) {
-            "automation_steps_json exceeds maximum of $MAX_AUTOMATION_STEPS steps."
-        }
-        buildList {
-            for (i in 0 until array.length()) {
-                val obj = array.getJSONObject(i)
-                val stepActionName = obj.optString("action").trim().lowercase()
-                require(stepActionName.isNotEmpty()) { "Step $i is missing 'action'." }
-                val selector = UiNodeSelector(
-                    exactText = obj.optString("exact_text").trim().ifEmpty { null },
-                    containsText = obj.optString("contains_text").trim().ifEmpty { null },
-                    contentDescription = obj.optString("content_description").trim().ifEmpty { null },
-                    hintText = obj.optString("hint_text").trim().ifEmpty { null },
-                    resourceIdSuffix = obj.optString("resource_id").trim().ifEmpty { null },
-                    requireClickable = stepActionName == "click",
-                    requireEditable = stepActionName == "set_text"
-                )
-                val hasSelector = selector.exactText != null || selector.containsText != null ||
-                    selector.contentDescription != null || selector.hintText != null ||
-                    selector.resourceIdSuffix != null
-                val uiAction: UiAutomationAction = when (stepActionName) {
-                    "click" -> {
-                        require(hasSelector) { "Step $i click requires a selector." }
-                        UiAutomationAction.Click(selector)
-                    }
-                    "set_text" -> {
-                        require(obj.has("text")) { "Step $i set_text requires 'text'." }
-                        UiAutomationAction.SetText(selector.copy(requireEditable = true), obj.optString("text"))
-                    }
-                    "focus" -> {
-                        require(hasSelector) { "Step $i focus requires a selector." }
-                        UiAutomationAction.Focus(selector)
-                    }
-                    "ime_enter" -> UiAutomationAction.ImeEnter(if (hasSelector) selector else null)
-                    "scroll_forward" -> UiAutomationAction.ScrollForward(if (hasSelector) selector else null)
-                    "scroll_backward" -> UiAutomationAction.ScrollBackward(if (hasSelector) selector else null)
-                    "back" -> UiAutomationAction.NavigateBack
-                    "home" -> UiAutomationAction.NavigateHome
-                    "recents" -> UiAutomationAction.NavigateRecents
-                    "wait_for_screen" -> UiAutomationAction.WaitForScreen(
-                        expectedPackage = obj.optString("expected_package").trim().ifEmpty { null },
-                        expectedText = obj.optString("expected_text").trim().ifEmpty { null }
-                    )
-                    "tap_coordinates" -> {
-                        require(obj.has("x") && obj.has("y")) { "Step $i tap_coordinates requires integer x and y." }
-                        val x = obj.getInt("x")
-                        val y = obj.getInt("y")
-                        require(x >= 0 && y >= 0) { "Step $i tap_coordinates requires non-negative x and y." }
-                        UiAutomationAction.TapCoordinatesFallback(x, y, obj.optString("description", "workflow step"))
-                    }
-                    else -> error("Unsupported automation step action \"$stepActionName\" at index $i.")
-                }
-                add(
-                    UiAutomationStepSpec(
-                        stepId = obj.optString("step_id").trim().ifEmpty { "step_${i + 1}" },
-                        description = obj.optString("description").trim().ifEmpty { uiAction.label },
-                        action = uiAction,
-                        expectedPackageAfter = obj.optString("expected_package_after").trim().ifEmpty { null },
-                        expectedTextAfter = obj.optString("expected_text_after").trim().ifEmpty { null },
-                        allowCoordinateFallback = obj.optBoolean("allow_coordinate_fallback", false),
-                        verifyTextEntered = stepActionName == "set_text",
-                        milestoneOnSuccess = if (i == array.length() - 1) WorkflowStage.FINAL_VERIFIED else WorkflowStage.DESTINATION_OPENED
-                    )
-                )
-            }
-        }
-    }
+    internal fun parseAutomationSteps(rawJson: String?): Result<List<UiAutomationStepSpec>> =
+        Companion.validateAutomationStepsJson(rawJson)
 
     companion object {
         const val TOOL_ID = "cross_app_workflow"
         private const val MAX_AUTOMATION_STEPS = 12
+
+        fun validateAutomationStepsJson(rawJson: String?): Result<List<UiAutomationStepSpec>> = runCatching {
+            if (rawJson.isNullOrBlank()) return@runCatching emptyList()
+            val array = org.json.JSONArray(rawJson)
+            require(array.length() <= MAX_AUTOMATION_STEPS) {
+                "automation_steps_json exceeds maximum of $MAX_AUTOMATION_STEPS steps."
+            }
+            buildList {
+                for (i in 0 until array.length()) {
+                    val obj = array.getJSONObject(i)
+                    val stepActionName = obj.optString("action").trim().lowercase()
+                    require(stepActionName.isNotEmpty()) { "Step $i is missing 'action'." }
+                    val selector = UiNodeSelector(
+                        exactText = obj.optString("exact_text").trim().ifEmpty { null },
+                        containsText = obj.optString("contains_text").trim().ifEmpty { null },
+                        contentDescription = obj.optString("content_description").trim().ifEmpty { null },
+                        hintText = obj.optString("hint_text").trim().ifEmpty { null },
+                        resourceIdSuffix = obj.optString("resource_id").trim().ifEmpty { null },
+                        requireClickable = stepActionName == "click",
+                        requireEditable = stepActionName == "set_text"
+                    )
+                    val hasSelector = selector.exactText != null || selector.containsText != null ||
+                        selector.contentDescription != null || selector.hintText != null ||
+                        selector.resourceIdSuffix != null
+                    val uiAction: UiAutomationAction = when (stepActionName) {
+                        "click" -> {
+                            require(hasSelector) { "Step $i click requires a selector." }
+                            UiAutomationAction.Click(selector)
+                        }
+                        "set_text" -> {
+                            require(obj.has("text")) { "Step $i set_text requires 'text'." }
+                            UiAutomationAction.SetText(selector.copy(requireEditable = true), obj.optString("text"))
+                        }
+                        "focus" -> {
+                            require(hasSelector) { "Step $i focus requires a selector." }
+                            UiAutomationAction.Focus(selector)
+                        }
+                        "ime_enter" -> UiAutomationAction.ImeEnter(if (hasSelector) selector else null)
+                        "scroll_forward" -> UiAutomationAction.ScrollForward(if (hasSelector) selector else null)
+                        "scroll_backward" -> UiAutomationAction.ScrollBackward(if (hasSelector) selector else null)
+                        "back" -> UiAutomationAction.NavigateBack
+                        "home" -> UiAutomationAction.NavigateHome
+                        "recents" -> UiAutomationAction.NavigateRecents
+                        "wait_for_screen" -> UiAutomationAction.WaitForScreen(
+                            expectedPackage = obj.optString("expected_package").trim().ifEmpty { null },
+                            expectedText = obj.optString("expected_text").trim().ifEmpty { null }
+                        )
+                        "tap_coordinates" -> {
+                            require(obj.has("x") && obj.has("y")) { "Step $i tap_coordinates requires integer x and y." }
+                            val x = obj.getInt("x")
+                            val y = obj.getInt("y")
+                            require(x >= 0 && y >= 0) { "Step $i tap_coordinates requires non-negative x and y." }
+                            UiAutomationAction.TapCoordinatesFallback(x, y, obj.optString("description", "workflow step"))
+                        }
+                        else -> error("Unsupported automation step action \"$stepActionName\" at index $i.")
+                    }
+                    add(
+                        UiAutomationStepSpec(
+                            stepId = obj.optString("step_id").trim().ifEmpty { "step_${i + 1}" },
+                            description = obj.optString("description").trim().ifEmpty { uiAction.label },
+                            action = uiAction,
+                            expectedPackageAfter = obj.optString("expected_package_after").trim().ifEmpty { null },
+                            expectedTextAfter = obj.optString("expected_text_after").trim().ifEmpty { null },
+                            allowCoordinateFallback = obj.optBoolean("allow_coordinate_fallback", false),
+                            verifyTextEntered = stepActionName == "set_text",
+                            milestoneOnSuccess = if (i == array.length() - 1) WorkflowStage.FINAL_VERIFIED else WorkflowStage.DESTINATION_OPENED
+                        )
+                    )
+                }
+            }
+        }
     }
 }

@@ -338,7 +338,7 @@ class NotesIntegrationAdapter(
             "Direct ACTION_SEND ComponentName (${sendComp!!.flattenToShortString()})"
         }
 
-        // If Accessibility UI automation is genuinely connected AND steps are provided, finish and verify save.
+        // If Accessibility UI automation is genuinely connected AND explicit steps are provided, run them.
         if (uiDriver != null && uiDriver.isConnected && request.automationSteps.isNotEmpty()) {
             val machine = UiAutomationStateMachine(uiDriver, delayFn = delayFn, clockFn = clockFn)
             val uiReport = machine.executeWorkflow(request.automationSteps)
@@ -384,22 +384,28 @@ class NotesIntegrationAdapter(
             )
         }
 
-        val driverConnected = uiDriver != null && uiDriver.isConnected
-        val noAutoReason = if (!driverConnected) {
-            ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
-        } else {
-            ManualInterventionReason.UNSUPPORTED_APP_FLOW
+        // When Accessibility is connected and no explicit steps were supplied, run the
+        // deterministic Notes Save & Persistence Verification pipeline:
+        // OPEN_NOTES -> CONTENT_COMPOSED -> COMMIT_ACTION_READY -> COMMIT_ACTION_DISPATCHED
+        // -> COMMIT_ACTION_OBSERVED -> VERIFY_PERSISTENCE (CONTENT_SAVED only with evidence).
+        if (uiDriver != null && uiDriver.isConnected) {
+            return executeDeterministicNotesSave(
+                uiDriver = uiDriver,
+                targetApp = targetApp,
+                chosenComp = chosenComp,
+                mechanismLabel = mechanismLabel,
+                intentAction = intent.action.orEmpty(),
+                title = title,
+                body = body,
+                combinedText = combinedText
+            )
         }
-        val remainingText = if (driverConnected) {
-            "Confirm and tap Save inside ${targetApp.appName} (AccessibilityService is connected, but no save-button workflow steps were provided for this app)."
-        } else {
+
+        val noAutoReason = ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
+        val remainingText =
             "Confirm and tap Save inside ${targetApp.appName} (enable NOVA UI Automation in Accessibility Settings for automated save verification)."
-        }
-        val summaryText = if (driverConnected) {
-            "Opened ${targetApp.appName} directly with the prepared note (Share Sheet bypassed). AccessibilityService is connected, but no app-specific save steps were supplied so save state was not auto-verified."
-        } else {
+        val summaryText =
             "Opened ${targetApp.appName} directly with the prepared note (Share Sheet bypassed). Save state cannot be verified without an active AccessibilityService."
-        }
         return CrossAppExecutionResult(
             success = true,
             stage = WorkflowStage.CONTENT_COMPOSED,
@@ -420,9 +426,347 @@ class NotesIntegrationAdapter(
                 "note_title" to title.ifBlank { "NOVA Note" },
                 "note_length_chars" to combinedText.length.toString(),
                 "intent_action" to intent.action.orEmpty(),
-                "accessibility_connected" to driverConnected.toString()
+                "accessibility_connected" to "false"
             )
         )
+    }
+
+    private suspend fun executeDeterministicNotesSave(
+        uiDriver: UiAutomationDriver,
+        targetApp: DiscoveredApp,
+        chosenComp: android.content.ComponentName?,
+        mechanismLabel: String,
+        intentAction: String,
+        title: String,
+        body: String,
+        combinedText: String
+    ): CrossAppExecutionResult {
+        val transitions = mutableListOf<UiStateTransitionRecord>()
+        val uniqueMarker = title.takeIf { it.isNotBlank() } ?: body.lineSequence().firstOrNull { it.isNotBlank() }?.take(36).orEmpty()
+
+        // 1. Observe post-launch editor screen (wait briefly for target app to enter foreground).
+        delayFn(150L)
+        var preSave = uiDriver.captureScreen()
+        var attempts = 0
+        while (attempts < 3 && (preSave == null || !preSave.packageName.equals(targetApp.packageName, ignoreCase = true))) {
+            delayFn(150L)
+            preSave = uiDriver.captureScreen()
+            attempts++
+        }
+
+        if (preSave == null || !preSave.packageName.equals(targetApp.packageName, ignoreCase = true)) {
+            val observedPkg = preSave?.packageName ?: "none"
+            transitions += UiStateTransitionRecord(
+                stepId = "notes_observe_editor",
+                state = UiAutomationRunState.FAILED,
+                actionLabel = "ObserveEditor(${targetApp.packageName})",
+                screenPackage = preSave?.packageName,
+                outcome = "Expected ${targetApp.packageName}, observed $observedPkg",
+                timestampMs = clockFn(),
+                executionMethod = uiDriver.driverLabel
+            )
+            return CrossAppExecutionResult(
+                success = true,
+                stage = WorkflowStage.CONTENT_COMPOSED,
+                selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                executionMethod = ExecutionMethod.INTENT_HANDOFF,
+                executionMethodDetail = "$mechanismLabel + AccessibilityService (Editor Not Observed)",
+                targetAppName = targetApp.appName,
+                targetPackage = targetApp.packageName,
+                targetComponent = chosenComp?.flattenToShortString(),
+                chooserBypassed = true,
+                manualInterventionRequired = true,
+                manualInterventionReason = ManualInterventionReason.UI_AUTOMATION_STOPPED,
+                remainingUserAction = "Switch to ${targetApp.appName}, verify the note content, and tap Save.",
+                verified = false,
+                summary = "Launched ${targetApp.appName}, but foreground screen was $observedPkg instead of the note editor; save was not attempted.",
+                contentPreview = combinedText.take(240),
+                uiTransitions = transitions,
+                metadata = mapOf(
+                    "note_title" to title.ifBlank { "NOVA Note" },
+                    "intent_action" to intentAction,
+                    "accessibility_connected" to "true",
+                    "observed_package" to observedPkg
+                )
+            )
+        }
+
+        transitions += UiStateTransitionRecord(
+            stepId = "notes_compose_observed",
+            state = UiAutomationRunState.VERIFYING_STATE,
+            actionLabel = "VerifyEditorForeground",
+            screenPackage = preSave.packageName,
+            outcome = "CONTENT_COMPOSED observed in ${preSave.packageName}",
+            timestampMs = clockFn(),
+            executionMethod = uiDriver.driverLabel
+        )
+
+        // 2. Locate concrete Save / Done / Check control on the live screen.
+        val saveMatch = findUniqueNoteSaveControl(preSave)
+        if (saveMatch !is SaveControlMatch.Found) {
+            val (reason, detail) = when (saveMatch) {
+                is SaveControlMatch.Ambiguous -> ManualInterventionReason.AMBIGUOUS_TARGET to
+                    "Multiple matching Save controls found (${saveMatch.labels.joinToString(", ")}); refused to guess."
+                SaveControlMatch.NotFound -> ManualInterventionReason.UNSUPPORTED_APP_FLOW to
+                    "No unambiguous Save/Done control was visible in ${targetApp.appName}; stopped truthfully at CONTENT_COMPOSED."
+            }
+            transitions += UiStateTransitionRecord(
+                stepId = "notes_locate_save",
+                state = UiAutomationRunState.PAUSED_FOR_USER,
+                actionLabel = "LocateSaveControl",
+                screenPackage = preSave.packageName,
+                outcome = detail,
+                timestampMs = clockFn(),
+                executionMethod = uiDriver.driverLabel
+            )
+            return CrossAppExecutionResult(
+                success = true,
+                stage = WorkflowStage.CONTENT_COMPOSED,
+                selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                executionMethod = ExecutionMethod.INTENT_HANDOFF,
+                executionMethodDetail = "$mechanismLabel + AccessibilityService (Save Control Unavailable)",
+                targetAppName = targetApp.appName,
+                targetPackage = targetApp.packageName,
+                targetComponent = chosenComp?.flattenToShortString(),
+                chooserBypassed = true,
+                manualInterventionRequired = true,
+                manualInterventionReason = reason,
+                remainingUserAction = "Confirm and tap Save inside ${targetApp.appName}.",
+                verified = false,
+                summary = "Opened ${targetApp.appName} with note content (Share Sheet bypassed). $detail",
+                contentPreview = combinedText.take(240),
+                uiTransitions = transitions,
+                metadata = mapOf(
+                    "note_title" to title.ifBlank { "NOVA Note" },
+                    "note_length_chars" to combinedText.length.toString(),
+                    "intent_action" to intentAction,
+                    "accessibility_connected" to "true"
+                )
+            )
+        }
+
+        val saveNode = saveMatch.node
+        val saveLabel = saveNode.text?.takeIf { it.isNotBlank() }
+            ?: saveNode.contentDescription?.takeIf { it.isNotBlank() }
+            ?: saveNode.viewIdResourceName?.substringAfterLast("/")
+            ?: saveNode.nodeId
+        transitions += UiStateTransitionRecord(
+            stepId = "notes_save_ready",
+            state = UiAutomationRunState.RESOLVING_ELEMENT,
+            actionLabel = "CommitActionReady($saveLabel)",
+            screenPackage = preSave.packageName,
+            outcome = "COMMIT_ACTION_READY: matched unique Save control \"$saveLabel\"",
+            timestampMs = clockFn(),
+            executionMethod = uiDriver.driverLabel
+        )
+
+        // 3. Dispatch Save AT MOST ONCE (reject stale/missing target before clicking).
+        val clicked = uiDriver.performClick(saveNode.nodeId)
+        if (!clicked) {
+            val clickErr = uiDriver.lastActionError ?: "performClick returned false for \"$saveLabel\""
+            transitions += UiStateTransitionRecord(
+                stepId = "notes_save_dispatch",
+                state = UiAutomationRunState.FAILED,
+                actionLabel = "ActivateSave($saveLabel)",
+                screenPackage = preSave.packageName,
+                outcome = clickErr,
+                timestampMs = clockFn(),
+                executionMethod = uiDriver.driverLabel
+            )
+            return CrossAppExecutionResult(
+                success = false,
+                stage = WorkflowStage.COMMIT_ACTION_READY,
+                selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                executionMethod = ExecutionMethod.ACCESSIBILITY_SERVICE,
+                executionMethodDetail = "$mechanismLabel + Save Click Failed",
+                targetAppName = targetApp.appName,
+                targetPackage = targetApp.packageName,
+                targetComponent = chosenComp?.flattenToShortString(),
+                chooserBypassed = true,
+                manualInterventionRequired = true,
+                manualInterventionReason = ManualInterventionReason.UI_AUTOMATION_STOPPED,
+                remainingUserAction = "Tap Save manually inside ${targetApp.appName}.",
+                verified = false,
+                summary = "Located Save control \"$saveLabel\" in ${targetApp.appName}, but clicking it failed: $clickErr",
+                contentPreview = combinedText.take(240),
+                errorDetail = clickErr,
+                uiTransitions = transitions
+            )
+        }
+
+        transitions += UiStateTransitionRecord(
+            stepId = "notes_save_dispatch",
+            state = UiAutomationRunState.EXECUTING_ACTION,
+            actionLabel = "ActivateSave($saveLabel)",
+            screenPackage = preSave.packageName,
+            outcome = "COMMIT_ACTION_DISPATCHED (single dispatch)",
+            timestampMs = clockFn(),
+            executionMethod = uiDriver.driverLabel
+        )
+
+        // 4. Observe post-save screen & independently verify persistence (never trust click==true alone).
+        delayFn(200L)
+        val postSave = uiDriver.captureScreen()
+        transitions += UiStateTransitionRecord(
+            stepId = "notes_observe_post_save",
+            state = UiAutomationRunState.WAITING_FOR_TRANSITION,
+            actionLabel = "ObservePostSave",
+            screenPackage = postSave?.packageName,
+            outcome = "COMMIT_ACTION_OBSERVED (activity=${postSave?.activityName ?: "unknown"})",
+            timestampMs = clockFn(),
+            executionMethod = uiDriver.driverLabel
+        )
+
+        val persistence = evaluateNoteSavePersistence(preSave, postSave, saveNode.nodeId, uniqueMarker)
+        transitions += UiStateTransitionRecord(
+            stepId = "notes_verify_persistence",
+            state = if (persistence.verified) UiAutomationRunState.COMPLETED else UiAutomationRunState.PAUSED_FOR_USER,
+            actionLabel = "VerifyPersistence",
+            screenPackage = postSave?.packageName,
+            outcome = persistence.evidence,
+            timestampMs = clockFn(),
+            executionMethod = uiDriver.driverLabel
+        )
+
+        return if (persistence.verified) {
+            CrossAppExecutionResult(
+                success = true,
+                stage = WorkflowStage.CONTENT_SAVED,
+                selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                executionMethod = ExecutionMethod.ACCESSIBILITY_SERVICE,
+                executionMethodDetail = "$mechanismLabel + AccessibilityService Save Verified",
+                targetAppName = targetApp.appName,
+                targetPackage = targetApp.packageName,
+                targetComponent = chosenComp?.flattenToShortString(),
+                chooserBypassed = true,
+                manualInterventionRequired = false,
+                manualInterventionReason = ManualInterventionReason.NONE,
+                remainingUserAction = null,
+                verified = true,
+                summary = "Created and verified note saved in ${targetApp.appName}: ${persistence.evidence}",
+                contentPreview = combinedText.take(240),
+                uiTransitions = transitions,
+                metadata = mapOf(
+                    "note_title" to title.ifBlank { "NOVA Note" },
+                    "save_control" to saveLabel,
+                    "persistence_evidence" to persistence.evidence,
+                    "accessibility_connected" to "true"
+                )
+            )
+        } else {
+            CrossAppExecutionResult(
+                success = true,
+                stage = WorkflowStage.COMMIT_ACTION_OBSERVED,
+                selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                executionMethod = ExecutionMethod.ACCESSIBILITY_SERVICE,
+                executionMethodDetail = "$mechanismLabel + Save Dispatched (Persistence Unverified)",
+                targetAppName = targetApp.appName,
+                targetPackage = targetApp.packageName,
+                targetComponent = chosenComp?.flattenToShortString(),
+                chooserBypassed = true,
+                manualInterventionRequired = true,
+                manualInterventionReason = ManualInterventionReason.UI_AUTOMATION_STOPPED,
+                remainingUserAction = "Verify that the note was actually saved in ${targetApp.appName} (NOVA did not re-tap Save).",
+                verified = false,
+                summary = "Tapped Save (\"$saveLabel\") in ${targetApp.appName}, but persistence could not be independently verified: ${persistence.evidence}",
+                contentPreview = combinedText.take(240),
+                uiTransitions = transitions,
+                metadata = mapOf(
+                    "note_title" to title.ifBlank { "NOVA Note" },
+                    "save_control" to saveLabel,
+                    "persistence_evidence" to persistence.evidence,
+                    "accessibility_connected" to "true"
+                )
+            )
+        }
+    }
+
+    internal sealed interface SaveControlMatch {
+        data class Found(val node: AccessibleNode) : SaveControlMatch
+        data class Ambiguous(val labels: List<String>) : SaveControlMatch
+        data object NotFound : SaveControlMatch
+    }
+
+    internal data class PersistenceCheck(val verified: Boolean, val evidence: String)
+
+    internal fun findUniqueNoteSaveControl(snapshot: UiScreenSnapshot): SaveControlMatch {
+        val candidates = snapshot.allNodes.filter { node ->
+            node.isVisible && node.isEnabled && node.isEffectivelyClickable
+        }.mapNotNull { node ->
+            val label = node.text?.trim().orEmpty()
+            val desc = node.contentDescription?.trim().orEmpty()
+            val resSuffix = node.viewIdResourceName?.substringAfterLast("/")?.trim().orEmpty()
+            val combined = "$label $desc $resSuffix".lowercase()
+            if (NEGATIVE_SAVE_TOKENS.any { combined.contains(it) }) return@mapNotNull null
+
+            val exactScore = when {
+                label.equals("save", ignoreCase = true) || desc.equals("save", ignoreCase = true) -> 100
+                label.equals("save note", ignoreCase = true) || desc.equals("save note", ignoreCase = true) -> 100
+                resSuffix.equals("save", ignoreCase = true) || resSuffix.equals("menu_save", ignoreCase = true) ||
+                    resSuffix.equals("btn_save", ignoreCase = true) || resSuffix.equals("save_button", ignoreCase = true) ||
+                    resSuffix.equals("done", ignoreCase = true) || resSuffix.equals("menu_done", ignoreCase = true) -> 95
+                label.equals("done", ignoreCase = true) || desc.equals("done", ignoreCase = true) -> 90
+                desc.equals("save changes", ignoreCase = true) || resSuffix.contains("save_note") -> 90
+                else -> 0
+            }
+            if (exactScore > 0) node to exactScore else null
+        }
+
+        if (candidates.isEmpty()) return SaveControlMatch.NotFound
+        val topScore = candidates.maxOf { it.second }
+        val topNodes = candidates.filter { it.second == topScore }.map { it.first }
+        return if (topNodes.size == 1) {
+            SaveControlMatch.Found(topNodes.single())
+        } else {
+            SaveControlMatch.Ambiguous(
+                topNodes.map {
+                    it.text?.takeIf { t -> t.isNotBlank() }
+                        ?: it.contentDescription?.takeIf { d -> d.isNotBlank() }
+                        ?: it.viewIdResourceName
+                        ?: it.nodeId
+                }
+            )
+        }
+    }
+
+    internal fun evaluateNoteSavePersistence(
+        preSave: UiScreenSnapshot,
+        postSave: UiScreenSnapshot?,
+        saveNodeId: String,
+        uniqueMarker: String
+    ): PersistenceCheck {
+        if (postSave == null) {
+            return PersistenceCheck(false, "Post-save screen observation was unavailable.")
+        }
+        val saveStillVisible = postSave.allNodes.any {
+            it.isVisible && it.isEnabled && it.isEffectivelyClickable && (
+                it.nodeId == saveNodeId ||
+                    it.text?.equals("save", ignoreCase = true) == true ||
+                    it.contentDescription?.equals("save", ignoreCase = true) == true
+                )
+        }
+        val activityChanged = !preSave.activityName.isNullOrBlank() &&
+            !postSave.activityName.isNullOrBlank() &&
+            !preSave.activityName.equals(postSave.activityName, ignoreCase = true)
+        val markerVisible = uniqueMarker.isNotBlank() && postSave.containsText(uniqueMarker)
+        val explicitSavedIndicator = postSave.containsText("note saved") || postSave.containsText("saved")
+
+        return when {
+            !saveStillVisible && markerVisible && activityChanged ->
+                PersistenceCheck(true, "Editor exited (${postSave.activityName}), Save control cleared, and note \"$uniqueMarker\" is visible.")
+            !saveStillVisible && markerVisible ->
+                PersistenceCheck(true, "Save control cleared and note \"$uniqueMarker\" persisted on screen.")
+            !saveStillVisible && explicitSavedIndicator ->
+                PersistenceCheck(true, "Save control cleared and explicit saved confirmation observed.")
+            saveStillVisible ->
+                PersistenceCheck(false, "Save control is still visible on screen after click; note may not be saved.")
+            else ->
+                PersistenceCheck(false, "Save control cleared, but note marker \"$uniqueMarker\" was not observed on post-save screen.")
+        }
+    }
+
+    companion object {
+        private val NEGATIVE_SAVE_TOKENS = listOf("discard", "cancel", "delete", "trash", "remove", "unsaved", "don't save", "do not save")
     }
 }
 

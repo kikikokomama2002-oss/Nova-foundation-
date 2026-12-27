@@ -77,7 +77,8 @@ class NovaToolEngineMotor(
                     mightHaveAlreadySucceeded = dispatchState.mayHaveTakenEffect,
                     evidence = evidence,
                     dispatchedAtMs = nowMs,
-                    usedFallbackBackend = evidence["used_coordinate_fallback"] == "true"
+                    usedFallbackBackend = evidence["used_coordinate_fallback"] == "true",
+                    rawToolResult = result
                 )
             }
             is ToolExecutionResult.NeedsConfirmation -> MotorDispatchResult(
@@ -87,7 +88,8 @@ class NovaToolEngineMotor(
                 mightHaveAlreadySucceeded = false,
                 errorDetail = result.reason,
                 errorCode = ToolErrorType.CONFIRMATION_REQUIRED.name,
-                dispatchedAtMs = nowMs
+                dispatchedAtMs = nowMs,
+                rawToolResult = result
             )
             is ToolExecutionResult.MissingPermission -> MotorDispatchResult(
                 dispatchState = ActionDispatchState.NOT_DISPATCHED,
@@ -96,7 +98,8 @@ class NovaToolEngineMotor(
                 mightHaveAlreadySucceeded = false,
                 errorDetail = result.detail,
                 errorCode = ToolErrorType.PERMISSION_DENIED.name,
-                dispatchedAtMs = nowMs
+                dispatchedAtMs = nowMs,
+                rawToolResult = result
             )
             is ToolExecutionResult.Denied -> MotorDispatchResult(
                 dispatchState = ActionDispatchState.NOT_DISPATCHED,
@@ -105,7 +108,8 @@ class NovaToolEngineMotor(
                 mightHaveAlreadySucceeded = false,
                 errorDetail = result.reason,
                 errorCode = ToolErrorType.PERMISSION_DENIED.name,
-                dispatchedAtMs = nowMs
+                dispatchedAtMs = nowMs,
+                rawToolResult = result
             )
             is ToolExecutionResult.NotImplemented -> MotorDispatchResult(
                 dispatchState = ActionDispatchState.NOT_DISPATCHED,
@@ -114,7 +118,8 @@ class NovaToolEngineMotor(
                 mightHaveAlreadySucceeded = false,
                 errorDetail = result.targetPhase,
                 errorCode = ToolErrorType.UNSUPPORTED_OPERATION.name,
-                dispatchedAtMs = nowMs
+                dispatchedAtMs = nowMs,
+                rawToolResult = result
             )
             is ToolExecutionResult.Cancelled -> MotorDispatchResult(
                 dispatchState = ActionDispatchState.NOT_DISPATCHED,
@@ -123,7 +128,8 @@ class NovaToolEngineMotor(
                 mightHaveAlreadySucceeded = false,
                 errorDetail = result.reason,
                 errorCode = ToolErrorType.CANCELLED.name,
-                dispatchedAtMs = nowMs
+                dispatchedAtMs = nowMs,
+                rawToolResult = result
             )
             is ToolExecutionResult.TimedOut -> MotorDispatchResult(
                 dispatchState = ActionDispatchState.UNCERTAIN,
@@ -132,7 +138,8 @@ class NovaToolEngineMotor(
                 mightHaveAlreadySucceeded = proposal.actionKind.isFinalCommit,
                 errorDetail = "Timed out after ${result.timeoutMs}ms.",
                 errorCode = ToolErrorType.TIMEOUT.name,
-                dispatchedAtMs = nowMs
+                dispatchedAtMs = nowMs,
+                rawToolResult = result
             )
             is ToolExecutionResult.Failed -> {
                 val doNotRetry = result.error.contains("uncertain", ignoreCase = true) ||
@@ -149,7 +156,8 @@ class NovaToolEngineMotor(
                     mightHaveAlreadySucceeded = dispatchState == ActionDispatchState.UNCERTAIN,
                     errorDetail = result.error,
                     errorCode = result.errorType.name,
-                    dispatchedAtMs = nowMs
+                    dispatchedAtMs = nowMs,
+                    rawToolResult = result
                 )
             }
         }

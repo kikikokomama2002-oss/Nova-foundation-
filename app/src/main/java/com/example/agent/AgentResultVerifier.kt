@@ -69,8 +69,12 @@ object AgentResultVerifier {
         val waitingForUserSteps = completedWithEvidence.filter {
             it.verificationStatus == AgentVerificationStatus.WAITING_FOR_USER_INTERACTION
         }
-        val completedUnverifiedByStep = completedWithEvidence.filter {
-            it.verificationStatus == AgentVerificationStatus.COMPLETED_UNVERIFIED
+        val completedUnverifiedByStep = completedWithEvidence.filter { step ->
+            val cpVer = step.resultEvidence["cp_verification_state"]?.uppercase()
+            step.verificationStatus == AgentVerificationStatus.COMPLETED_UNVERIFIED ||
+                step.verificationStatus == AgentVerificationStatus.UNVERIFIED ||
+                step.verificationStatus == AgentVerificationStatus.UNVERIFIABLE ||
+                (cpVer != null && cpVer != "VERIFIED")
         }
         val allFailedNeedPermission = failed.isNotEmpty() && failed.all {
             it.verificationStatus == AgentVerificationStatus.WAITING_FOR_PERMISSION

@@ -280,7 +280,8 @@ data class MotorDispatchResult(
     val errorCode: String? = null,
     val evidence: Map<String, String> = emptyMap(),
     val dispatchedAtMs: Long = System.currentTimeMillis(),
-    val usedFallbackBackend: Boolean = false
+    val usedFallbackBackend: Boolean = false,
+    val rawToolResult: com.example.domain.model.ToolExecutionResult? = null
 )
 
 /**

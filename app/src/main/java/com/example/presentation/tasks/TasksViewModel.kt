@@ -312,6 +312,44 @@ class TasksViewModel(
                 errorDetail = null
             )
 
+            val controller = agentOrchestrator?.controlPlaneController
+            val stepFingerprints = steps.associate { s ->
+                s.id to engine.canonicalApprovalFingerprint(s.toolId, CommandPlanner.decodeArgsJson(s.argumentsJson))
+            }
+            if (controller != null) {
+                val kinds = steps.map { s ->
+                    com.example.agent.control.ControlPlaneProposal.inferActionKind(
+                        s.toolId,
+                        CommandPlanner.decodeArgsJson(s.argumentsJson)
+                    )
+                }.toSet()
+                val maxRisk = steps.maxByOrNull { it.riskLevel.ordinal }?.riskLevel
+                    ?: com.example.domain.model.ToolRiskLevel.LOW
+                val policy = com.example.agent.control.TaskApprovalPolicy(
+                    taskId = taskId,
+                    approvedObjective = task.title,
+                    approvedPlanVersion = 1,
+                    allowedActionKinds = com.example.agent.control.TaskApprovalPolicy.DEFAULT_ORDINARY_KINDS,
+                    allowedMaxRiskLevel = com.example.domain.model.ToolRiskLevel.MODERATE,
+                    approvedStepFingerprints = stepFingerprints
+                )
+                controller.registerApprovalPolicy(policy)
+                controller.syncPlanGeneration(
+                    taskId = taskId,
+                    objective = task.title,
+                    planVersion = 1,
+                    stepIds = steps.map { it.id },
+                    requiresFinalCommit = kinds.any { it.isFinalCommit },
+                    plannedActionKinds = kinds,
+                    maxRiskLevel = maxRisk,
+                    maxIterations = (steps.size * 2).coerceAtLeast(4),
+                    maxDurationMs = 120_000L
+                )
+            }
+
+            var hasUnverifiedStep = false
+            val unverifiedReasons = mutableListOf<String>()
+
             try {
                 for (step in steps) {
                     if (step.status == ToolStepStatus.COMPLETED) {
@@ -328,31 +366,133 @@ class TasksViewModel(
                     stepsRepo.upsertStep(runningStep)
 
                     val args = CommandPlanner.decodeArgsJson(step.argumentsJson)
-                    val result = engine.execute(
-                        ToolExecutionRequest(
+                    val fingerprint = stepFingerprints[step.id]
+                        ?: engine.canonicalApprovalFingerprint(step.toolId, args)
+
+                    val result: ToolExecutionResult
+                    var verificationState: com.example.agent.control.ActionVerificationState? = null
+                    var verificationSummary: String? = null
+                    var verificationRequiresUser = false
+
+                    if (controller != null) {
+                        val actionKind = com.example.agent.control.ControlPlaneProposal.inferActionKind(step.toolId, args)
+                        val proposal = com.example.agent.control.ControlPlaneProposal(
+                            proposalId = "${step.id}_task_v1",
+                            taskId = taskId,
+                            stepId = step.id,
+                            generation = 1,
+                            observationId = null,
                             toolId = step.toolId,
-                            parameters = args,
-                            requestedByConversationId = task.sourceConversationId,
-                            userConfirmed = true,
-                            context = ToolExecutionContext(
+                            description = step.toolName,
+                            arguments = args,
+                            actionKind = actionKind,
+                            targetPackage = args["target_package"],
+                            targetDescription = args["target_app"] ?: args["contact"] ?: args["target"],
+                            isFinalCommit = actionKind.isFinalCommit,
+                            requiresObservation = step.toolId == "ui_automation",
+                            riskLevel = step.riskLevel,
+                            expectedOutcomeSummary = step.toolName,
+                            expectedPackageAfter = args["expected_package_after"],
+                            expectedTextAfter = args["expected_text_after"],
+                            requiresUserConfirmation = step.requiresApproval,
+                            approvedFingerprint = fingerprint,
+                            currentFingerprint = fingerprint
+                        )
+                        val cpOutcome = controller.executeAuthoritativeStep(
+                            taskId = taskId,
+                            objective = task.title,
+                            proposal = proposal,
+                            executionContext = ToolExecutionContext(
                                 conversationId = task.sourceConversationId,
                                 taskId = taskId,
                                 stepIndex = step.stepIndex,
-                                source = "TASKS_QUEUE",
+                                source = "TASKS_QUEUE_CONTROLLER",
                                 userConfirmed = true,
-                                privacyRedactLogs = redact
+                                privacyRedactLogs = redact,
+                                approvedActionFingerprint = fingerprint
+                            ),
+                            settleDelayMs = if (proposal.requiresObservation) 150L else 0L
+                        )
+                        verificationState = cpOutcome.verification.state
+                        verificationSummary = cpOutcome.verification.summary
+                        verificationRequiresUser = cpOutcome.verification.requiresUserAction
+                        result = if (!cpOutcome.decision.isAllowed) {
+                            when (cpOutcome.decision.verdict) {
+                                com.example.agent.control.AdmissionVerdict.REQUIRE_CONFIRMATION ->
+                                    ToolExecutionResult.NeedsConfirmation(
+                                        toolId = step.toolId,
+                                        toolName = step.toolName,
+                                        riskLevel = step.riskLevel,
+                                        reason = cpOutcome.decision.reason,
+                                        parameters = args
+                                    )
+                                com.example.agent.control.AdmissionVerdict.BLOCKED_BY_CAPABILITY ->
+                                    ToolExecutionResult.MissingPermission(
+                                        toolId = step.toolId,
+                                        missingPermissionIds = emptyList(),
+                                        detail = cpOutcome.decision.reason
+                                    )
+                                else -> ToolExecutionResult.Denied(
+                                    reason = cpOutcome.decision.reason
+                                )
+                            }
+                        } else {
+                            cpOutcome.dispatch?.rawToolResult ?: ToolExecutionResult.Failed(
+                                error = cpOutcome.verification.summary,
+                                errorType = com.example.domain.model.ToolErrorType.EXECUTION_FAILED
+                            )
+                        }
+                    } else {
+                        result = engine.execute(
+                            ToolExecutionRequest(
+                                toolId = step.toolId,
+                                parameters = args,
+                                requestedByConversationId = task.sourceConversationId,
+                                userConfirmed = true,
+                                context = ToolExecutionContext(
+                                    conversationId = task.sourceConversationId,
+                                    taskId = taskId,
+                                    stepIndex = step.stepIndex,
+                                    source = "TASKS_QUEUE",
+                                    userConfirmed = true,
+                                    privacyRedactLogs = redact,
+                                    approvedActionFingerprint = fingerprint
+                                )
                             )
                         )
-                    )
+                    }
 
                     when (result) {
                         is ToolExecutionResult.Succeeded -> {
+                            val outputRequiresUser =
+                                result.output[com.example.domain.model.ExecutionMethod.REQUIRES_USER_INTERACTION_KEY]
+                                    ?.equals("true", ignoreCase = true) == true
+                            val outputVerifiedFalse =
+                                result.output["verified"]?.equals("false", ignoreCase = true) == true
+                            val stepVerified = when {
+                                verificationState != null ->
+                                    verificationState == com.example.agent.control.ActionVerificationState.VERIFIED &&
+                                        !verificationRequiresUser && !outputRequiresUser && !outputVerifiedFalse
+                                else -> !outputRequiresUser && !outputVerifiedFalse
+                            }
+
                             completedCount += 1
-                            summaries.add("${step.toolName}: ${result.summary}")
+                            val statusPrefix = if (stepVerified) "" else "[Unverified] "
+                            summaries.add("${step.toolName}: $statusPrefix${result.summary}")
+                            if (!stepVerified) {
+                                hasUnverifiedStep = true
+                                unverifiedReasons.add(
+                                    verificationSummary ?: if (outputRequiresUser) {
+                                        "${step.toolName} requires manual confirmation in the target app."
+                                    } else {
+                                        "${step.toolName} completed without independent verification."
+                                    }
+                                )
+                            }
                             stepsRepo.upsertStep(
                                 runningStep.copy(
                                     status = ToolStepStatus.COMPLETED,
-                                    resultSummary = result.summary,
+                                    resultSummary = "$statusPrefix${result.summary}",
                                     finishedAt = System.currentTimeMillis()
                                 )
                             )
@@ -415,15 +555,28 @@ class TasksViewModel(
                     }
                 }
 
-                taskRepository.updateTaskProgress(
-                    taskId = taskId,
-                    status = TaskStatus.COMPLETED,
-                    completedSteps = completedCount,
-                    summaryOutput = summaries.joinToString("\n"),
-                    errorDetail = null
-                )
-                selectedStatusFlow.value = TaskStatus.COMPLETED
-                feedbackFlow.value = "Completed $completedCount step(s)."
+                if (hasUnverifiedStep) {
+                    val detail = unverifiedReasons.joinToString(" | ")
+                    taskRepository.updateTaskProgress(
+                        taskId = taskId,
+                        status = TaskStatus.PAUSED,
+                        completedSteps = completedCount,
+                        summaryOutput = summaries.joinToString("\n"),
+                        errorDetail = "Partially completed — verification pending: $detail"
+                    )
+                    selectedStatusFlow.value = TaskStatus.PAUSED
+                    feedbackFlow.value = "Steps ran, but final result could not be verified: $detail"
+                } else {
+                    taskRepository.updateTaskProgress(
+                        taskId = taskId,
+                        status = TaskStatus.COMPLETED,
+                        completedSteps = completedCount,
+                        summaryOutput = summaries.joinToString("\n"),
+                        errorDetail = null
+                    )
+                    selectedStatusFlow.value = TaskStatus.COMPLETED
+                    feedbackFlow.value = "Completed and verified $completedCount step(s)."
+                }
             } catch (ce: CancellationException) {
                 taskRepository.updateTaskStatus(taskId, TaskStatus.PAUSED, "Paused by user.")
                 selectedStatusFlow.value = TaskStatus.PAUSED

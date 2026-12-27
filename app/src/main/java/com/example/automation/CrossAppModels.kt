@@ -23,8 +23,12 @@ enum class WorkflowStage(val label: String, val isFullyVerifiedCompletion: Boole
     APP_OPENED("Application Opened"),
     DESTINATION_OPENED("Destination Opened"),
     CONTENT_COMPOSED("Content Composed"),
+    COMMIT_ACTION_READY("Commit Action Ready"),
+    COMMIT_ACTION_DISPATCHED("Commit Action Dispatched"),
+    COMMIT_ACTION_OBSERVED("Commit Action Observed"),
     CONTENT_SAVED("Content Saved", isFullyVerifiedCompletion = true),
     MESSAGE_SENT("Message Sent", isFullyVerifiedCompletion = true),
+    CALL_INITIATED("Call Initiated", isFullyVerifiedCompletion = true),
     FINAL_VERIFIED("Final Operation Verified", isFullyVerifiedCompletion = true),
     BLOCKED("Blocked / Failed")
 }

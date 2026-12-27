@@ -45,7 +45,9 @@ data class ActiveTaskSession(
     val isCancelled: AtomicBoolean = AtomicBoolean(false),
     val generation: AtomicInteger = AtomicInteger(1),
     var lastConfirmedFingerprint: String? = null,
-    var lastConfirmedStepId: String? = null
+    var lastConfirmedStepId: String? = null,
+    var approvalPolicy: TaskApprovalPolicy? = null,
+    val seenPlanSignatures: MutableSet<String> = mutableSetOf()
 )
 
 /**
@@ -67,7 +69,8 @@ class AgentExecutionController(
     private val capabilityNegotiator: CapabilityNegotiator? = null,
     private val settleFn: suspend (Long) -> Unit = { ms -> if (ms > 0) delay(ms) },
     private val clockFn: () -> Long = { System.currentTimeMillis() },
-    private val onLedgerEvent: (suspend (taskId: String, eventType: String, message: String, detail: String?) -> Unit)? = null
+    private val onLedgerEvent: (suspend (taskId: String, eventType: String, message: String, detail: String?) -> Unit)? = null,
+    val hasLiveObservationProvider: Boolean = true
 ) {
     private val executionMutex = Mutex()
     private val sessions = ConcurrentHashMap<String, ActiveTaskSession>()
@@ -75,9 +78,84 @@ class AgentExecutionController(
     @Volatile
     private var activeTaskId: String? = null
 
+    val failureDeduplicator: FailureDeduplicator = FailureDeduplicator()
+
     fun activeTaskSession(): ActiveTaskSession? = activeTaskId?.let { sessions[it] }
     fun getLedger(taskId: String): TaskLedger? = sessions[taskId]?.ledger
+    fun getApprovalPolicy(taskId: String): TaskApprovalPolicy? = sessions[taskId]?.approvalPolicy
     fun exportDiagnosticsTrace(taskId: String): String? = sessions[taskId]?.ledger?.exportTrace()
+
+    fun registerApprovalPolicy(policy: TaskApprovalPolicy) {
+        val session = sessions.getOrPut(policy.taskId) {
+            ActiveTaskSession(
+                taskId = policy.taskId,
+                ledger = TaskLedger(taskId = policy.taskId, userObjective = policy.approvedObjective, createdAtMs = clockFn()),
+                startedAtMs = clockFn()
+            )
+        }
+        session.approvalPolicy = policy
+        session.generation.set(maxOf(session.generation.get(), policy.approvedPlanVersion))
+        session.ledger.bumpGeneration(policy.approvedPlanVersion)
+    }
+
+    fun syncPlanGeneration(
+        taskId: String,
+        objective: String,
+        planVersion: Int,
+        stepIds: List<String>,
+        requiresFinalCommit: Boolean = false,
+        plannedActionKinds: Set<ActionKind> = emptySet(),
+        maxRiskLevel: com.example.domain.model.ToolRiskLevel = com.example.domain.model.ToolRiskLevel.LOW,
+        maxIterations: Int = 16,
+        maxDurationMs: Long = 120_000L
+    ): Boolean {
+        val session = sessions.getOrPut(taskId) {
+            ActiveTaskSession(
+                taskId = taskId,
+                ledger = TaskLedger(taskId = taskId, userObjective = objective, createdAtMs = clockFn()),
+                maxIterations = maxIterations,
+                maxDurationMs = maxDurationMs,
+                startedAtMs = clockFn()
+            )
+        }
+        if (planVersion >= session.generation.get()) {
+            session.generation.set(planVersion)
+        }
+        session.ledger.setPlannedSteps(stepIds, session.generation.get(), requiresFinalCommit)
+        val policy = session.approvalPolicy
+        val isReplan = policy != null && planVersion > policy.approvedPlanVersion
+        val objectiveChanged = policy != null &&
+            objective.trim().lowercase() != policy.approvedObjective.trim().lowercase()
+        val policyExpiredOrCancelled = policy != null && (policy.cancelled || policy.isExpiredAt(clockFn()))
+        val scopeExpandedOnReplan = policy != null && isReplan && !policy.isValidForPlan(
+            objective = objective,
+            plannedActionKinds = plannedActionKinds,
+            maxRiskLevel = maxRiskLevel,
+            nowMs = clockFn()
+        )
+        val policyStillValid = policy == null || (!objectiveChanged && !policyExpiredOrCancelled && !scopeExpandedOnReplan)
+        if (policy != null && !policyStillValid) {
+            session.approvalPolicy = policy.withCancelled()
+        }
+        return policyStillValid
+    }
+
+    fun recordPlanSignatureAndCheckDuplicate(taskId: String, signature: String): Boolean {
+        val session = sessions[taskId] ?: return false
+        return !session.seenPlanSignatures.add(signature)
+    }
+
+    fun clearPauseForResume(taskId: String) {
+        val session = sessions[taskId] ?: return
+        session.isPaused.set(false)
+        session.isHumanTakeover = false
+    }
+
+    fun recordAndShouldEmitFailure(event: StructuredFailureEvent): Boolean =
+        failureDeduplicator.recordAndShouldEmitToUi(event)
+
+    fun failureEventsForTask(taskId: String): List<StructuredFailureEvent> =
+        failureDeduplicator.eventsForTask(taskId)
 
     data class AdmittedStepTicket(
         val session: ActiveTaskSession,
@@ -86,6 +164,18 @@ class AgentExecutionController(
         val preObservation: AndroidAgentObservation,
         val admittedAtMs: Long
     )
+
+    data class ControllerStepOutcome(
+        val proposal: ControlPlaneProposal,
+        val decision: AdmissionDecision,
+        val preObservation: AndroidAgentObservation,
+        val postObservation: AndroidAgentObservation?,
+        val dispatch: MotorDispatchResult?,
+        val verification: VerificationOutcome,
+        val effectiveGeneration: Int
+    ) {
+        val wasDispatched: Boolean get() = decision.isAllowed && dispatch != null
+    }
 
     /**
      * Step 1 of authoritative two-phase execution for callers that need the raw backend result.
@@ -111,7 +201,6 @@ class AgentExecutionController(
         val ledger = session.ledger
         val nowBefore = clockFn()
         ledger.setCurrentStep(proposal.stepId)
-        ledger.bumpGeneration(proposal.generation)
         val caps = runCatching { capabilityNegotiator?.assess() }.getOrNull()
 
         ledger.recordTransition(ControlPlaneTaskState.OBSERVING, "Observing before ${proposal.stepId}", nowBefore)
@@ -146,7 +235,8 @@ class AgentExecutionController(
                 nowMs = nowBefore,
                 isCancelled = session.isCancelled.get(),
                 isHumanTakeoverActive = session.isHumanTakeover,
-                expectedTopologyHash = expectedTopologyHash
+                expectedTopologyHash = expectedTopologyHash,
+                approvalPolicy = session.approvalPolicy
             )
         )
         emitEvent(taskId, "ADMISSION_${decision.verdict.name}", "${proposal.stepId}: ${decision.reason}", decision.ruleId)
@@ -178,7 +268,11 @@ class AgentExecutionController(
                     admissionVerdict = decision.verdict,
                     admissionReason = decision.reason,
                     dispatchState = ActionDispatchState.NOT_DISPATCHED,
-                    verificationState = ActionVerificationState.FAILED,
+                    verificationState = if (decision.verdict == AdmissionVerdict.REQUIRE_CONFIRMATION) {
+                        ActionVerificationState.NOT_CHECKED
+                    } else {
+                        ActionVerificationState.FAILED
+                    },
                     verificationSummary = decision.reason,
                     mightHaveAlreadySucceeded = false,
                     timestampMs = nowBefore
@@ -272,6 +366,7 @@ class AgentExecutionController(
         val session = sessions[taskId] ?: return false
         if (session.ledger.currentState.isTerminal) return false
         session.isCancelled.set(true)
+        session.approvalPolicy = session.approvalPolicy?.withCancelled()
         session.generation.incrementAndGet()
         session.ledger.bumpGeneration(session.generation.get())
         session.ledger.recordTransition(ControlPlaneTaskState.CANCELLING, reason, clockFn())
@@ -294,11 +389,15 @@ class AgentExecutionController(
         if (approved) {
             session.lastConfirmedStepId = stepId
             session.lastConfirmedFingerprint = fingerprint
+            if (fingerprint != null) {
+                session.approvalPolicy = session.approvalPolicy?.withStepFingerprint(stepId, fingerprint)
+            }
             session.isPaused.set(false)
             session.isHumanTakeover = false
             session.ledger.recordTransition(ControlPlaneTaskState.OBSERVING, "User confirmed step $stepId; re-observing before resuming.", now)
         } else {
             session.ledger.markStepFailed(stepId)
+            session.approvalPolicy = session.approvalPolicy?.withCancelled()
             session.ledger.recordTransition(ControlPlaneTaskState.CANCELLED, "User denied step $stepId.", now)
         }
     }
@@ -318,6 +417,34 @@ class AgentExecutionController(
         maxIterations: Int = 16,
         maxDurationMs: Long = 120_000L
     ): Pair<MotorDispatchResult?, VerificationOutcome> {
+        val outcome = executeAuthoritativeStep(
+            taskId = taskId,
+            objective = objective,
+            proposal = proposal,
+            executionContext = executionContext,
+            settleDelayMs = settleDelayMs,
+            expectedTopologyHash = expectedTopologyHash,
+            maxIterations = maxIterations,
+            maxDurationMs = maxDurationMs
+        )
+        return outcome.dispatch to outcome.verification
+    }
+
+    /**
+     * Sole authoritative production execution path for one agent step:
+     * Observe -> Admit (with TaskApprovalPolicy) -> Motor Dispatch (exactly once) -> Settle -> Re-observe -> Verify -> Record Lineage.
+     */
+    suspend fun executeAuthoritativeStep(
+        taskId: String,
+        objective: String,
+        proposal: ControlPlaneProposal,
+        executionContext: ToolExecutionContext,
+        settleDelayMs: Long = 200L,
+        expectedTopologyHash: String? = null,
+        maxIterations: Int = 16,
+        maxDurationMs: Long = 120_000L,
+        elapsedMsOverride: Long? = null
+    ): ControllerStepOutcome {
         val session = sessions.getOrPut(taskId) {
             ActiveTaskSession(
                 taskId = taskId,
@@ -330,7 +457,6 @@ class AgentExecutionController(
         val ledger = session.ledger
         val nowBefore = clockFn()
         ledger.setCurrentStep(proposal.stepId)
-        ledger.bumpGeneration(proposal.generation)
         val caps = runCatching { capabilityNegotiator?.assess() }.getOrNull()
 
         // Capture fresh observation before admission
@@ -339,7 +465,6 @@ class AgentExecutionController(
             .getOrElse { AndroidAgentObservation.unavailable(it.message ?: "Observation failed", nowBefore) }
         ledger.setCurrentObservation(preObs.observationId)
 
-        // If caller did not bind a specific observationId, bind to the fresh capture ONLY when not stale-testing
         val boundProposal = if (proposal.requiresObservation && proposal.observationId == null && preObs.isAvailable) {
             proposal.copy(observationId = preObs.observationId)
         } else {
@@ -361,12 +486,13 @@ class AgentExecutionController(
             ledger = ledger,
             iterationsUsed = session.iterationsUsed,
             maxIterations = session.maxIterations,
-            elapsedMs = (nowBefore - session.startedAtMs).coerceAtLeast(0L),
+            elapsedMs = elapsedMsOverride ?: (nowBefore - session.startedAtMs).coerceAtLeast(0L),
             maxDurationMs = session.maxDurationMs,
             nowMs = nowBefore,
             isCancelled = session.isCancelled.get(),
             isHumanTakeoverActive = session.isHumanTakeover,
-            expectedTopologyHash = expectedTopologyHash
+            expectedTopologyHash = expectedTopologyHash,
+            approvalPolicy = session.approvalPolicy
         )
         val decision = admission.evaluate(effectiveProposal, admitCtx)
         emitEvent(taskId, "ADMISSION_${decision.verdict.name}", "${proposal.stepId}: ${decision.reason}", decision.ruleId)
@@ -377,62 +503,89 @@ class AgentExecutionController(
                 AdmissionVerdict.BLOCKED_BY_CAPABILITY -> ControlPlaneTaskState.BLOCKED
                 AdmissionVerdict.REPLAN -> ControlPlaneTaskState.REPLANNING
                 AdmissionVerdict.REOBSERVE -> ControlPlaneTaskState.OBSERVING
-                else -> ControlPlaneTaskState.FAILED
+                else -> if (session.isCancelled.get() || decision.ruleId == "task_cancelled") {
+                    ControlPlaneTaskState.CANCELLED
+                } else if (session.isHumanTakeover || session.isPaused.get() || decision.ruleId == "human_takeover_active") {
+                    ControlPlaneTaskState.PAUSED
+                } else {
+                    ControlPlaneTaskState.FAILED
+                }
             }
             ledger.recordTransition(targetState, decision.reason, clockFn())
+            val verState = if (decision.verdict == AdmissionVerdict.REQUIRE_CONFIRMATION) {
+                ActionVerificationState.NOT_CHECKED
+            } else {
+                ActionVerificationState.FAILED
+            }
             ledger.recordAction(
                 LedgerActionEntry(
                     taskId = taskId,
-                    stepId = proposal.stepId,
-                    proposalId = proposal.proposalId,
-                    generation = proposal.generation,
+                    stepId = effectiveProposal.stepId,
+                    proposalId = effectiveProposal.proposalId,
+                    generation = effectiveProposal.generation,
                     preObservationId = preObs.observationId,
                     postObservationId = null,
-                    actionKind = proposal.actionKind,
-                    actionSignature = proposal.actionSignature(),
-                    targetIdentity = proposal.targetDescription ?: proposal.targetPackage,
+                    actionKind = effectiveProposal.actionKind,
+                    actionSignature = effectiveProposal.actionSignature(),
+                    targetIdentity = effectiveProposal.targetDescription ?: effectiveProposal.targetPackage,
                     backend = MotorBackend.NONE,
                     admissionVerdict = decision.verdict,
                     admissionReason = decision.reason,
                     dispatchState = ActionDispatchState.NOT_DISPATCHED,
-                    verificationState = ActionVerificationState.FAILED,
+                    verificationState = verState,
                     verificationSummary = decision.reason,
                     mightHaveAlreadySucceeded = false,
                     timestampMs = clockFn()
                 )
             )
-            return null to VerificationOutcome(
-                state = ActionVerificationState.FAILED,
-                summary = decision.reason,
-                preObservationId = preObs.observationId,
-                actionAccepted = false,
-                actionDispatched = false,
-                requiresUserAction = decision.shouldPauseForUser,
-                remainingUserAction = if (decision.shouldPauseForUser) decision.reason else null
+            return ControllerStepOutcome(
+                proposal = effectiveProposal,
+                decision = decision,
+                preObservation = preObs,
+                postObservation = null,
+                dispatch = null,
+                verification = VerificationOutcome(
+                    state = verState,
+                    summary = decision.reason,
+                    preObservationId = preObs.observationId,
+                    actionAccepted = false,
+                    actionDispatched = false,
+                    requiresUserAction = decision.shouldPauseForUser,
+                    remainingUserAction = if (decision.shouldPauseForUser) decision.reason else null
+                ),
+                effectiveGeneration = session.generation.get()
             )
         }
 
-        // Execute exactly the admitted action
+        val approvedByPolicy = decision.metadata["approval_source"] == "task_policy"
+        val approvedByFingerprint = decision.metadata["approval_source"] == "step_fingerprint" ||
+            (effectiveProposal.approvedFingerprint != null &&
+                effectiveProposal.approvedFingerprint == effectiveProposal.currentFingerprint)
+        val authorizedContext = executionContext.copy(
+            userConfirmed = executionContext.userConfirmed || approvedByPolicy || approvedByFingerprint,
+            approvedActionFingerprint = executionContext.approvedActionFingerprint
+                ?: effectiveProposal.approvedFingerprint
+                ?: effectiveProposal.currentFingerprint?.takeIf { approvedByFingerprint }
+        )
+
         session.iterationsUsed++
-        ledger.recordTransition(ControlPlaneTaskState.EXECUTING, "Dispatching ${proposal.stepId}", clockFn())
+        ledger.recordTransition(ControlPlaneTaskState.EXECUTING, "Dispatching ${effectiveProposal.stepId}", clockFn())
         val dispatch = try {
-            motor.dispatch(effectiveProposal, preObs, executionContext)
+            motor.dispatch(effectiveProposal, preObs, authorizedContext)
         } catch (ce: CancellationException) {
             session.isCancelled.set(true)
             runCatching { motor.releaseHeldInputs() }
-            ledger.recordTransition(ControlPlaneTaskState.CANCELLED, "Cancelled during dispatch of ${proposal.stepId}.", clockFn())
+            ledger.recordTransition(ControlPlaneTaskState.CANCELLED, "Cancelled during dispatch of ${effectiveProposal.stepId}.", clockFn())
             throw ce
         }
 
-        // Wait for settlement, then capture fresh post-action observation
-        ledger.recordTransition(ControlPlaneTaskState.WAITING_FOR_SETTLEMENT, "Waiting for settlement after ${proposal.stepId}", clockFn())
+        ledger.recordTransition(ControlPlaneTaskState.WAITING_FOR_SETTLEMENT, "Waiting for settlement after ${effectiveProposal.stepId}", clockFn())
         if (settleDelayMs > 0) settleFn(settleDelayMs)
         val postObs = runCatching { observationProvider.captureObservation() }
             .getOrElse { AndroidAgentObservation.unavailable(it.message ?: "Post-action observation failed", clockFn()) }
         ledger.setCurrentObservation(postObs.observationId)
 
-        // Verify strictly from evidence
-        ledger.recordTransition(ControlPlaneTaskState.VERIFYING, "Verifying ${proposal.stepId}", clockFn())
+        ledger.recordTransition(ControlPlaneTaskState.VERIFYING, "Verifying ${effectiveProposal.stepId}", clockFn())
         val verification = AgentTaskVerifier.verifyAction(
             proposal = effectiveProposal,
             dispatch = dispatch,
@@ -445,14 +598,14 @@ class AgentExecutionController(
         ledger.recordAction(
             LedgerActionEntry(
                 taskId = taskId,
-                stepId = proposal.stepId,
-                proposalId = proposal.proposalId,
-                generation = proposal.generation,
+                stepId = effectiveProposal.stepId,
+                proposalId = effectiveProposal.proposalId,
+                generation = effectiveProposal.generation,
                 preObservationId = preObs.observationId,
                 postObservationId = postObs.observationId,
-                actionKind = proposal.actionKind,
-                actionSignature = proposal.actionSignature(),
-                targetIdentity = proposal.targetDescription ?: proposal.targetPackage,
+                actionKind = effectiveProposal.actionKind,
+                actionSignature = effectiveProposal.actionSignature(),
+                targetIdentity = effectiveProposal.targetDescription ?: effectiveProposal.targetPackage,
                 backend = dispatch.backend,
                 admissionVerdict = decision.verdict,
                 admissionReason = decision.reason,
@@ -464,19 +617,27 @@ class AgentExecutionController(
             )
         )
         if (verification.state == ActionVerificationState.VERIFIED) {
-            ledger.markStepCompleted(proposal.stepId, proposal.isFinalCommit, verified = true)
+            ledger.markStepCompleted(effectiveProposal.stepId, effectiveProposal.isFinalCommit, verified = true)
         } else if (verification.state == ActionVerificationState.EXPECTED_CHANGE_OBSERVED) {
-            ledger.markStepCompleted(proposal.stepId, proposal.isFinalCommit, verified = false)
+            ledger.markStepCompleted(effectiveProposal.stepId, effectiveProposal.isFinalCommit, verified = false)
         } else if (verification.state == ActionVerificationState.FAILED) {
-            ledger.markStepFailed(proposal.stepId)
+            ledger.markStepFailed(effectiveProposal.stepId)
         }
         emitEvent(
             taskId,
             "VERIFY_${verification.state.name}",
-            "${proposal.stepId} via ${dispatch.backend.name}: ${verification.summary}",
+            "${effectiveProposal.stepId} via ${dispatch.backend.name}: ${verification.summary}",
             "obs=${preObs.observationId}->${postObs.observationId} disp=${dispatch.dispatchState.name}"
         )
-        return dispatch to verification
+        return ControllerStepOutcome(
+            proposal = effectiveProposal,
+            decision = decision,
+            preObservation = preObs,
+            postObservation = postObs,
+            dispatch = dispatch,
+            verification = verification,
+            effectiveGeneration = session.generation.get()
+        )
     }
 
     /**
@@ -589,7 +750,8 @@ class AgentExecutionController(
                         maxDurationMs = session.maxDurationMs,
                         nowMs = clockFn(),
                         isCancelled = session.isCancelled.get(),
-                        isHumanTakeoverActive = session.isHumanTakeover
+                        isHumanTakeoverActive = session.isHumanTakeover,
+                        approvalPolicy = session.approvalPolicy
                     )
                 )
                 emitEvent(taskId, "ADMISSION_${decision.verdict.name}", "${proposal.stepId}: ${decision.reason}", decision.ruleId)

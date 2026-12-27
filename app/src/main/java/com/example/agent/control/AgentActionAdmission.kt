@@ -16,7 +16,8 @@ data class AdmissionContext(
     val nowMs: Long,
     val isCancelled: Boolean = false,
     val isHumanTakeoverActive: Boolean = false,
-    val expectedTopologyHash: String? = null
+    val expectedTopologyHash: String? = null,
+    val approvalPolicy: TaskApprovalPolicy? = null
 )
 
 /**
@@ -244,22 +245,63 @@ class AgentActionAdmission(
             }
         }
 
-        // 9. Explicit user confirmation gate for consequential/final-commit/high-risk actions
-        val fingerprintMatches = proposal.approvedFingerprint != null &&
-            proposal.currentFingerprint != null &&
-            proposal.approvedFingerprint == proposal.currentFingerprint
-        val needsConfirmation = proposal.requiresUserConfirmation ||
-            proposal.riskLevel == ToolRiskLevel.HIGH ||
-            proposal.riskLevel == ToolRiskLevel.CRITICAL ||
-            (proposal.actionKind.isFinalCommit && proposal.actionKind.isPotentiallyIrreversible)
+        // 9. Explicit user confirmation gate backed by durable TaskApprovalPolicy
+        val policy = ctx.approvalPolicy
+        if (policy != null) {
+            when (val policyDecision = policy.evaluate(proposal, ctx.ledger.userObjective, ctx.nowMs)) {
+                is ApprovalPolicyDecision.ApprovedByPolicy -> {
+                    return AdmissionDecision(
+                        verdict = AdmissionVerdict.ALLOW,
+                        reason = policyDecision.reason,
+                        ruleId = "admitted_by_task_policy",
+                        metadata = mapOf("approval_source" to "task_policy")
+                    )
+                }
+                is ApprovalPolicyDecision.ApprovedByStepFingerprint -> {
+                    return AdmissionDecision(
+                        verdict = AdmissionVerdict.ALLOW,
+                        reason = "Action admitted with matching explicit step confirmation fingerprint.",
+                        ruleId = "admitted_with_fingerprint",
+                        metadata = mapOf("approval_source" to "step_fingerprint")
+                    )
+                }
+                is ApprovalPolicyDecision.RequiresFreshConfirmation -> {
+                    // Fall through to check if proposal requires confirmation (only allow if non-sensitive & explicitly opted out)
+                    val fingerprintMatches = proposal.approvedFingerprint != null &&
+                        proposal.currentFingerprint != null &&
+                        proposal.approvedFingerprint == proposal.currentFingerprint
+                    val mustConfirm = proposal.requiresUserConfirmation ||
+                        proposal.riskLevel == ToolRiskLevel.HIGH ||
+                        proposal.riskLevel == ToolRiskLevel.CRITICAL ||
+                        (proposal.actionKind.isFinalCommit && proposal.actionKind.isPotentiallyIrreversible) ||
+                        policyDecision.ruleId in setOf("objective_changed", "policy_cancelled", "policy_expired", "sensitive_requires_fresh_consent", "outside_policy_scope")
+                    if (mustConfirm && !fingerprintMatches) {
+                        return AdmissionDecision(
+                            verdict = AdmissionVerdict.REQUIRE_CONFIRMATION,
+                            reason = policyDecision.reason,
+                            ruleId = policyDecision.ruleId,
+                            shouldPauseForUser = true
+                        )
+                    }
+                }
+            }
+        } else {
+            val fingerprintMatches = proposal.approvedFingerprint != null &&
+                proposal.currentFingerprint != null &&
+                proposal.approvedFingerprint == proposal.currentFingerprint
+            val needsConfirmation = proposal.requiresUserConfirmation ||
+                proposal.riskLevel == ToolRiskLevel.HIGH ||
+                proposal.riskLevel == ToolRiskLevel.CRITICAL ||
+                (proposal.actionKind.isFinalCommit && proposal.actionKind.isPotentiallyIrreversible)
 
-        if (needsConfirmation && !fingerprintMatches) {
-            return AdmissionDecision(
-                verdict = AdmissionVerdict.REQUIRE_CONFIRMATION,
-                reason = "Action \"${proposal.description}\" (${proposal.actionKind.name}) requires explicit user approval matching current parameters.",
-                ruleId = "confirmation_required",
-                shouldPauseForUser = true
-            )
+            if (needsConfirmation && !fingerprintMatches) {
+                return AdmissionDecision(
+                    verdict = AdmissionVerdict.REQUIRE_CONFIRMATION,
+                    reason = "Action \"${proposal.description}\" (${proposal.actionKind.name}) requires explicit user approval matching current parameters.",
+                    ruleId = "confirmation_required",
+                    shouldPauseForUser = true
+                )
+            }
         }
 
         return AdmissionDecision(

@@ -576,6 +576,15 @@ class AgentPlanner(
             return if (matched.size in 1..10) matched else allTools
         }
 
+        internal fun formatToolSchemaForPrompt(t: ToolDefinition): String {
+            val params = t.parameters.joinToString(", ") { p ->
+                val enums = if (p.enumValues.isNotEmpty()) " enum=${p.enumValues}" else ""
+                val defaultNote = p.defaultValue?.let { " default=\"$it\"" }.orEmpty()
+                "${p.name}:${p.type.jsonType}${if (p.required) "*" else ""}$enums$defaultNote"
+            }
+            return "- ${t.id} (${t.riskLevel.name}): ${t.description} | params=[$params]"
+        }
+
         private fun buildPlanningPrompt(
             goal: String,
             workingContext: String,
@@ -587,11 +596,7 @@ class AgentPlanner(
             appendLine(workingContext)
             appendLine("\nAvailable tools:")
             tools.forEach { t ->
-                val params = t.parameters.joinToString(", ") { p ->
-                    val enums = if (p.enumValues.isNotEmpty()) " enum=${p.enumValues}" else ""
-                    "${p.name}:${p.type.jsonType}${if (p.required) "*" else ""}$enums"
-                }
-                appendLine("- ${t.id} (${t.riskLevel.name}): ${t.description} | params=[$params]")
+                appendLine(formatToolSchemaForPrompt(t))
             }
             appendLine("\nCross-app workflows: prefer cross_app_workflow (create_note_direct / share_to_app / send_message) to bypass generic Share Sheets. In multi-step plans, pass prior step outputs using {{prev_results}}, {{battery}}, {{storage}}, {{memory}}, or {{step_1}}.")
             appendLine("UI automation & commit rules: (1) For UI search tasks, always complete open/focus search -> set_text -> activate Search button or ime_enter -> verify results (do not stop after set_text). (2) For explicit WhatsApp send requests, use cross_app_workflow action=\"send_message\" target_app=\"WhatsApp\" (never silently downgrade to SMS). (3) Never confuse drafting/opening/composing with completion: include the final commit step (Send/Save/Submit/Call) when authorized. (4) Never propose opening Accessibility Settings when Accessibility is already reported connected. (5) Never claim success without observed verification evidence.")

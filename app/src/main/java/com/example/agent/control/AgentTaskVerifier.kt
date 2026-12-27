@@ -276,7 +276,7 @@ object AgentTaskVerifier {
 
         // 5. Verified final commit evidence
         if (proposal.toolId == "cross_app_workflow") {
-            val stageVerified = stageCode in setOf("CONTENT_SAVED", "MESSAGE_SENT", "FINAL_VERIFIED") && verifiedFlag == "true"
+            val stageVerified = stageCode in setOf("CONTENT_SAVED", "MESSAGE_SENT", "CALL_INITIATED", "FINAL_VERIFIED") && verifiedFlag == "true"
             evidence.add(
                 VerificationEvidence(
                     source = "CrossAppEngine",
@@ -419,8 +419,6 @@ object AgentTaskVerifier {
             latestForEachCompleted.all { it.verificationState == ActionVerificationState.VERIFIED }
 
         return if (allCompletedVerified && !anyUnverified && (!finalCommitRequired || ledger.finalCommitVerified)) {
-            ControlPlaneTaskState.COMPLETED_VERIFIED to ActionVerificationState.VERIFIED
-        } else if (allCompletedVerified && (!finalCommitRequired || ledger.finalCommitVerified)) {
             ControlPlaneTaskState.COMPLETED_VERIFIED to ActionVerificationState.VERIFIED
         } else {
             ControlPlaneTaskState.COMPLETED_UNVERIFIED to ActionVerificationState.UNVERIFIED

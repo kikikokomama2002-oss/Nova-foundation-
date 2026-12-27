@@ -188,6 +188,31 @@ class AgentOrchestrator(
                         }
 
                         agentRepository.replaceSteps(runId, plan.steps)
+                        val planKinds = plan.steps.map {
+                            com.example.agent.control.ControlPlaneProposal.inferActionKind(it.toolId, it.arguments)
+                        }.toSet()
+                        val planMaxRisk = plan.steps.maxByOrNull { it.riskLevel.ordinal }?.riskLevel
+                            ?: com.example.domain.model.ToolRiskLevel.LOW
+                        controlPlaneController?.let { ctrl ->
+                            ctrl.registerApprovalPolicy(
+                                com.example.agent.control.TaskApprovalPolicy.defaultForTask(
+                                    taskId = runId,
+                                    objective = cleanGoal,
+                                    planVersion = plan.version
+                                )
+                            )
+                            ctrl.syncPlanGeneration(
+                                taskId = runId,
+                                objective = cleanGoal,
+                                planVersion = plan.version,
+                                stepIds = plan.steps.map { it.stepId },
+                                requiresFinalCommit = planKinds.any { it.isFinalCommit },
+                                plannedActionKinds = planKinds,
+                                maxRiskLevel = planMaxRisk,
+                                maxIterations = limits.maxIterations,
+                                maxDurationMs = limits.maxDurationMs
+                            )
+                        }
                         val needsApproval = plan.steps.any { it.requiresApproval }
                         val readyState = if (needsApproval) AgentTaskState.WAITING_FOR_APPROVAL else AgentTaskState.PLAN_READY
                         val stopReason = if (needsApproval) "Review and approve sensitive step(s) before running." else null
@@ -393,6 +418,31 @@ class AgentOrchestrator(
                     is PlanValidationResult.Valid -> {
                         val plan = check.normalizedPlan
                         agentRepository.replaceSteps(runId, plan.steps)
+                        val planKinds = plan.steps.map {
+                            com.example.agent.control.ControlPlaneProposal.inferActionKind(it.toolId, it.arguments)
+                        }.toSet()
+                        val planMaxRisk = plan.steps.maxByOrNull { it.riskLevel.ordinal }?.riskLevel
+                            ?: com.example.domain.model.ToolRiskLevel.LOW
+                        controlPlaneController?.let { ctrl ->
+                            ctrl.registerApprovalPolicy(
+                                com.example.agent.control.TaskApprovalPolicy.defaultForTask(
+                                    taskId = runId,
+                                    objective = combinedGoal,
+                                    planVersion = plan.version
+                                )
+                            )
+                            ctrl.syncPlanGeneration(
+                                taskId = runId,
+                                objective = combinedGoal,
+                                planVersion = plan.version,
+                                stepIds = plan.steps.map { it.stepId },
+                                requiresFinalCommit = planKinds.any { it.isFinalCommit },
+                                plannedActionKinds = planKinds,
+                                maxRiskLevel = planMaxRisk,
+                                maxIterations = run.budgetLimits.maxIterations,
+                                maxDurationMs = run.budgetLimits.maxDurationMs
+                            )
+                        }
                         val needsApproval = plan.steps.any { it.requiresApproval }
                         val ready = assessedRun.copy(
                             state = if (needsApproval) AgentTaskState.WAITING_FOR_APPROVAL else AgentTaskState.PLAN_READY,
@@ -745,25 +795,27 @@ class AgentOrchestrator(
             val planner = AgentPlanner(providerFactory, toolExecutionEngine, commandPlanner)
             val validator = AgentPlanValidator(toolExecutionEngine)
             val replanner = AgentReplanner(providerFactory, toolExecutionEngine, planner, validator)
-            val controller = if (observationProvider != null) {
-                com.example.agent.control.AgentExecutionController(
-                    observationProvider = observationProvider,
-                    motor = com.example.agent.control.NovaToolEngineMotor(toolExecutionEngine),
-                    capabilityNegotiator = capabilityNegotiator,
-                    onLedgerEvent = { taskId, eventType, message, detail ->
-                        agentRepository.appendEvent(
-                            AgentEventRecord(
-                                id = UUID.randomUUID().toString(),
-                                runId = taskId,
-                                eventType = eventType,
-                                message = SecretRedactor.redact(message),
-                                detail = detail?.let { SecretRedactor.redact(it) },
-                                timestamp = System.currentTimeMillis()
-                            )
+            val effectiveObservationProvider = observationProvider ?: com.example.agent.control.ObservationProvider {
+                com.example.agent.control.AndroidAgentObservation.unavailable("No live observation provider attached.")
+            }
+            val controller = com.example.agent.control.AgentExecutionController(
+                observationProvider = effectiveObservationProvider,
+                motor = com.example.agent.control.NovaToolEngineMotor(toolExecutionEngine),
+                capabilityNegotiator = capabilityNegotiator,
+                onLedgerEvent = { taskId, eventType, message, detail ->
+                    agentRepository.appendEvent(
+                        AgentEventRecord(
+                            id = UUID.randomUUID().toString(),
+                            runId = taskId,
+                            eventType = eventType,
+                            message = SecretRedactor.redact(message),
+                            detail = detail?.let { SecretRedactor.redact(it) },
+                            timestamp = System.currentTimeMillis()
                         )
-                    }
-                )
-            } else null
+                    )
+                },
+                hasLiveObservationProvider = (observationProvider != null)
+            )
             val loop = AgentExecutionLoop(
                 agentRepository = agentRepository,
                 toolExecutionEngine = toolExecutionEngine,

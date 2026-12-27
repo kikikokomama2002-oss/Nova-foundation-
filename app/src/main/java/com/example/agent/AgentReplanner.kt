@@ -93,9 +93,9 @@ class AgentReplanner(
             }
             appendLine("Context:\n$workingContext")
             appendLine("Max NEW steps allowed: $remainingSlots")
-            appendLine("Available tools:")
+            appendLine("Available tools (exact canonical schemas — use only declared parameter names and enums):")
             availableTools.forEach { t ->
-                appendLine("- ${t.id} (${t.riskLevel.name}): ${t.description}")
+                appendLine(AgentPlanner.formatToolSchemaForPrompt(t))
             }
             appendLine("Return ONLY JSON with rationale, completion_criteria, and NEW steps (or empty steps array if no safe alternative exists).")
         }
