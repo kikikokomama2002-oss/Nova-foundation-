@@ -22,7 +22,11 @@ sealed interface AgentReplanOutcome {
         val usage: UsageMetadata? = null
     ) : AgentReplanOutcome
 
-    data class CannotReplan(val reason: String, val error: ClassifiedAgentError? = null) : AgentReplanOutcome
+    data class CannotReplan(
+        val reason: String,
+        val error: ClassifiedAgentError? = null,
+        val usage: UsageMetadata? = null
+    ) : AgentReplanOutcome
 }
 
 /**
@@ -88,10 +92,13 @@ class AgentReplanner(
                 appendLine("- none")
             } else {
                 completedSteps.forEach { s ->
-                    appendLine("- [${s.stepId}] ${s.toolId}: ${s.resultSummary.orEmpty()}")
+                    appendLine("- [${s.stepId}] ${s.toolId}: ${s.resultSummary.orEmpty().take(120)}")
                 }
             }
-            appendLine("Context:\n$workingContext")
+            val compactContext = if (workingContext.length > 1_600) {
+                workingContext.take(1_600) + "\n…[trimmed]"
+            } else workingContext
+            appendLine("Context:\n$compactContext")
             appendLine("Max NEW steps allowed: $remainingSlots")
             appendLine("Available tools (exact canonical schemas — use only declared parameter names and enums):")
             availableTools.forEach { t ->
@@ -137,7 +144,8 @@ class AgentReplanner(
                         reason = "Malformed replan response: ${ex.message}",
                         error = AgentErrorClassifier.classifyAiError(
                             AiChatError.MalformedResponse(ex.message ?: "Invalid replan JSON.")
-                        )
+                        ),
+                        usage = event.usage
                     )
                 }
 
@@ -159,7 +167,8 @@ class AgentReplanner(
 
                 if (sanitizedNewSteps.isEmpty()) {
                     return AgentReplanOutcome.CannotReplan(
-                        reason = "No safe alternative step could be generated for \"${failedStep.description}\"."
+                        reason = "No safe alternative step could be generated for \"${failedStep.description}\".",
+                        usage = event.usage
                     )
                 }
 
@@ -179,14 +188,16 @@ class AgentReplanner(
                         usage = event.usage
                     )
                     is PlanValidationResult.Invalid -> AgentReplanOutcome.CannotReplan(
-                        reason = "Revised plan rejected by validator: ${check.errors.joinToString("; ")}"
+                        reason = "Revised plan rejected by validator: ${check.errors.joinToString("; ")}",
+                        usage = event.usage
                     )
                 }
             }
 
             is AiStreamEvent.Failed -> AgentReplanOutcome.CannotReplan(
                 reason = event.error.userMessage,
-                error = AgentErrorClassifier.classifyAiError(event.error)
+                error = AgentErrorClassifier.classifyAiError(event.error),
+                usage = event.usage
             )
 
             else -> AgentReplanOutcome.CannotReplan(reason = "Replanning did not complete.")

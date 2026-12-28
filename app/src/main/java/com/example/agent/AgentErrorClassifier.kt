@@ -67,7 +67,7 @@ object AgentErrorClassifier {
                 category = AgentErrorCategory.MISSING_CAPABILITY_OR_PERMISSION,
                 message = result.detail,
                 retryable = false,
-                shouldReplan = true
+                shouldReplan = false
             )
             is ToolExecutionResult.Denied -> ClassifiedAgentError(
                 category = AgentErrorCategory.MISSING_CAPABILITY_OR_PERMISSION,
@@ -79,7 +79,7 @@ object AgentErrorClassifier {
                 category = AgentErrorCategory.MISSING_CAPABILITY_OR_PERMISSION,
                 message = "Tool \"${result.toolId}\" is not available (${result.targetPhase}).",
                 retryable = false,
-                shouldReplan = true
+                shouldReplan = false
             )
             is ToolExecutionResult.TimedOut -> ClassifiedAgentError(
                 category = AgentErrorCategory.TIMEOUT,
@@ -106,10 +106,10 @@ object AgentErrorClassifier {
                     ToolErrorType.CANCELLED -> AgentErrorCategory.USER_CANCELLED
                     ToolErrorType.EXECUTION_FAILED -> AgentErrorCategory.TOOL_FAILURE
                 }
-                val retryable = category == AgentErrorCategory.TIMEOUT || category == AgentErrorCategory.TOOL_FAILURE
+                val retryable = category == AgentErrorCategory.TIMEOUT ||
+                    (category == AgentErrorCategory.TOOL_FAILURE && attempt < 1)
                 val shouldReplan = category == AgentErrorCategory.UNEXPECTED_RESULT ||
-                    category == AgentErrorCategory.INVALID_PLAN_OR_ARGS ||
-                    category == AgentErrorCategory.MISSING_CAPABILITY_OR_PERMISSION
+                    category == AgentErrorCategory.INVALID_PLAN_OR_ARGS
                 ClassifiedAgentError(
                     category = category,
                     message = result.error,

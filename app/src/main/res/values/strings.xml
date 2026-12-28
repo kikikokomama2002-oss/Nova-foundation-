@@ -40,4 +40,8 @@
     <string name="cd_run_agent">Launch autonomous agent goal</string>
     <string name="nova_accessibility_service_label">NOVA UI Automation</string>
     <string name="nova_accessibility_service_description">Allows NOVA to complete user-requested multi-step tasks across installed apps when direct APIs or Intents are unavailable. Optional and disabled by default.</string>
+    <string name="copy_message">Copy</string>
+    <string name="message_copied">Copied</string>
+    <string name="cd_copy_message">Copy agent message</string>
+    <string name="cd_message_copied">Message copied to clipboard</string>
 </resources>

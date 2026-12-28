@@ -43,7 +43,6 @@ class AgentExecutionLoop(
             },
             motor = com.example.agent.control.NovaToolEngineMotor(toolExecutionEngine),
             settleFn = backoffDelayFn,
-            clockFn = { System.currentTimeMillis() },
             hasLiveObservationProvider = false
         )
     }
@@ -70,6 +69,8 @@ class AgentExecutionLoop(
         val baseElapsedMs = run.budgetUsage.elapsedMs
         var usage = run.budgetUsage
         val reobserveCounts = mutableMapOf<String, Int>()
+        val lastStepErrorSignatures = mutableMapOf<String, String>()
+        var consecutiveFailedSteps = 0
 
         val initialSteps = agentRepository.getSteps(runId).sortedBy { it.orderIndex }
         val initialKinds = initialSteps.map {
@@ -88,6 +89,11 @@ class AgentExecutionLoop(
             maxIterations = run.budgetLimits.maxIterations,
             maxDurationMs = run.budgetLimits.maxDurationMs
         )
+        // Seed initial plan signature so replanning cannot silently replay the exact same plan.
+        val initialSignature = computePlanSignature(initialSteps)
+        if (initialSignature.isNotBlank()) {
+            controller.recordPlanSignatureAndCheckDuplicate(runId, initialSignature)
+        }
         controller.clearPauseForResume(runId)
 
         while (true) {
@@ -113,13 +119,7 @@ class AgentExecutionLoop(
 
             val budgetCheck = AgentBudgetManager.checkBeforeIteration(run.budgetLimits, usage, steps.size)
             if (budgetCheck is BudgetCheckResult.Exhausted) {
-                recordEvent(runId, "BUDGET_EXHAUSTED", budgetCheck.reason, budgetCheck.limitName)
-                onAuditLog("Agent Budget Limit", budgetCheck.reason, runId, true, budgetCheck.reason)
-                return transitionRun(
-                    run.copy(budgetUsage = usage),
-                    AgentTaskState.PAUSED,
-                    stopReason = budgetCheck.reason
-                )
+                return pauseForBudgetExhausted(run.copy(budgetUsage = usage), steps, budgetCheck)
             }
 
             val uncertainStep = pendingSteps.firstOrNull { it.status == AgentStepStatus.UNCERTAIN_AFTER_RESTART }
@@ -226,122 +226,19 @@ class AgentExecutionLoop(
             }
 
             if (!cpOutcome.decision.isAllowed) {
-                val decision = cpOutcome.decision
-                recordEvent(
-                    runId,
-                    "ADMISSION_${decision.verdict.name}",
-                    "${readyStep.toolId}: ${decision.reason}",
-                    decision.ruleId
-                )
-                when (decision.verdict) {
-                    com.example.agent.control.AdmissionVerdict.REQUIRE_CONFIRMATION -> {
-                        agentRepository.upsertStep(
-                            startedStep.copy(
-                                status = AgentStepStatus.WAITING_FOR_APPROVAL,
-                                approvalStatus = AgentApprovalStatus.PENDING,
-                                errorDetail = decision.reason
-                            )
-                        )
-                        onAuditLog("Agent Approval Required", decision.reason, runId, false, null)
-                        runCatching {
-                            notificationCoordinator?.notifyApprovalNeeded(
-                                taskTitle = run.goal.take(60),
-                                reason = decision.reason,
-                                agentRunId = runId
-                            )
-                        }
-                        return transitionRun(run, AgentTaskState.WAITING_FOR_APPROVAL, stopReason = decision.reason)
-                    }
-                    com.example.agent.control.AdmissionVerdict.REOBSERVE -> {
-                        val count = (reobserveCounts[readyStep.stepId] ?: 0) + 1
-                        reobserveCounts[readyStep.stepId] = count
-                        if (count <= MAX_REOBSERVE_ATTEMPTS) {
-                            recordEvent(
-                                runId,
-                                "REOBSERVE_RETRY",
-                                "Re-observing before ${readyStep.toolId} ($count/$MAX_REOBSERVE_ATTEMPTS): ${decision.reason}"
-                            )
-                            backoffDelayFn(150L)
-                            agentRepository.upsertStep(startedStep.copy(status = AgentStepStatus.PENDING))
-                            continue
-                        }
-                        val failure = emitStructuredFailure(
-                            controller = controller,
-                            run = run,
-                            step = startedStep,
-                            category = AgentErrorCategory.UNEXPECTED_RESULT,
-                            retryEligible = false,
-                            recoveryResult = "REOBSERVE_EXHAUSTED",
-                            userMessage = "Fresh screen observation remained unavailable after $count attempts: ${decision.reason}",
-                            diagnosticDetail = decision.ruleId
-                        )
-                        agentRepository.upsertStep(
-                            startedStep.copy(
-                                status = AgentStepStatus.FAILED,
-                                errorCategory = failure.category,
-                                errorDetail = failure.userMessage,
-                                verificationStatus = AgentVerificationStatus.UNVERIFIED,
-                                finishedAt = clockFn()
-                            )
-                        )
-                        return finalizeAndVerify(run.copy(budgetUsage = usage), agentRepository.getSteps(runId))
-                    }
-                    com.example.agent.control.AdmissionVerdict.BLOCKED_BY_CAPABILITY -> {
-                        val capState = decision.metadata["capability_state"].orEmpty()
-                        val verStatus = if (capState == "UNSUPPORTED") {
-                            AgentVerificationStatus.UNSUPPORTED
-                        } else {
-                            AgentVerificationStatus.WAITING_FOR_PERMISSION
-                        }
-                        val failure = emitStructuredFailure(
-                            controller = controller,
-                            run = run,
-                            step = startedStep,
-                            category = AgentErrorCategory.MISSING_CAPABILITY_OR_PERMISSION,
-                            retryEligible = false,
-                            recoveryResult = "BLOCKED_BY_CAPABILITY",
-                            userMessage = decision.reason,
-                            diagnosticDetail = "capability_state=$capState rule=${decision.ruleId}"
-                        )
-                        agentRepository.upsertStep(
-                            startedStep.copy(
-                                status = AgentStepStatus.FAILED,
-                                errorCategory = failure.category,
-                                errorDetail = failure.userMessage,
-                                verificationStatus = verStatus,
-                                finishedAt = clockFn()
-                            )
-                        )
-                        return finalizeAndVerify(run.copy(budgetUsage = usage), agentRepository.getSteps(runId))
-                    }
-                    else -> {
-                        if (isCancelRequested() || decision.ruleId == "task_cancelled") {
-                            return finishAsCancelled(run, agentRepository.getSteps(runId))
-                        }
-                        if (isPauseRequested() || decision.ruleId == "human_takeover_active") {
-                            return transitionRun(run, AgentTaskState.PAUSED, stopReason = decision.reason)
-                        }
-                        val failure = emitStructuredFailure(
-                            controller = controller,
-                            run = run,
-                            step = startedStep,
-                            category = AgentErrorCategory.UNEXPECTED_RESULT,
-                            retryEligible = false,
-                            recoveryResult = decision.verdict.name,
-                            userMessage = decision.reason,
-                            diagnosticDetail = decision.ruleId
-                        )
-                        agentRepository.upsertStep(
-                            startedStep.copy(
-                                status = AgentStepStatus.FAILED,
-                                errorCategory = failure.category,
-                                errorDetail = failure.userMessage,
-                                verificationStatus = AgentVerificationStatus.FAILED,
-                                finishedAt = clockFn()
-                            )
-                        )
-                        return finalizeAndVerify(run.copy(budgetUsage = usage), agentRepository.getSteps(runId))
-                    }
+                when (val rejection = handleAdmissionRejection(
+                    controller = controller,
+                    run = run,
+                    startedStep = startedStep,
+                    readyStep = readyStep,
+                    decision = cpOutcome.decision,
+                    usage = usage,
+                    reobserveCounts = reobserveCounts,
+                    isPauseRequested = isPauseRequested,
+                    isCancelRequested = isCancelRequested
+                )) {
+                    is AdmissionRejectionOutcome.Continue -> continue
+                    is AdmissionRejectionOutcome.Stop -> return rejection.run
                 }
             }
 
@@ -415,6 +312,12 @@ class AgentExecutionLoop(
                             finishedAt = clockFn()
                         )
                     )
+                    if (stepVerification != AgentVerificationStatus.FAILED) {
+                        consecutiveFailedSteps = 0
+                        lastStepErrorSignatures.remove(readyStep.stepId)
+                    } else {
+                        consecutiveFailedSteps++
+                    }
                     recordEvent(runId, "STEP_COMPLETED", "${readyStep.toolId} (${stepVerification.label})", safeSummary)
                 }
 
@@ -439,13 +342,20 @@ class AgentExecutionLoop(
 
                 else -> {
                     val classified = AgentErrorClassifier.classifyToolResult(result, attempt = readyStep.retryCount)
+                    val errorSig = "${readyStep.toolId}:${classified.category.name}:${classified.message.trim().lowercase().take(160)}"
+                    val repeatedIdenticalFailure = lastStepErrorSignatures[readyStep.stepId] == errorSig
+                    lastStepErrorSignatures[readyStep.stepId] = errorSig
+                    consecutiveFailedSteps++
+
                     val invalidSchemaOrUnknown = result is ToolExecutionResult.Failed &&
                         result.errorType == com.example.domain.model.ToolErrorType.INVALID_ARGUMENTS ||
                         result is ToolExecutionResult.Denied
                     val uncertainCommit = dispatch?.dispatchState == com.example.agent.control.ActionDispatchState.UNCERTAIN &&
                         cpOutcome.proposal.isFinalCommit
                     val loopBlocked = outcomeEval?.loopRiskDetected == true ||
-                        outcomeEval?.decision == com.example.domain.model.StepEvaluationDecision.STOP_UNSUPPORTED
+                        outcomeEval?.decision == com.example.domain.model.StepEvaluationDecision.STOP_UNSUPPORTED ||
+                        repeatedIdenticalFailure ||
+                        consecutiveFailedSteps >= MAX_CONSECUTIVE_FAILURES
                     val canRetry = !invalidSchemaOrUnknown &&
                         !uncertainCommit &&
                         !loopBlocked &&
@@ -498,7 +408,13 @@ class AgentExecutionLoop(
                         else -> AgentVerificationStatus.FAILED
                     }
 
-                    val failureMessage = outcomeEval?.rationale?.takeIf { loopBlocked } ?: classified.message
+                    val failureMessage = when {
+                        repeatedIdenticalFailure -> "Stopped after repeated identical failure on \"${readyStep.description}\": ${classified.message}"
+                        consecutiveFailedSteps >= MAX_CONSECUTIVE_FAILURES -> "Stopped after $consecutiveFailedSteps consecutive failed attempts: ${classified.message}"
+                        outcomeEval?.loopRiskDetected == true || outcomeEval?.decision == com.example.domain.model.StepEvaluationDecision.STOP_UNSUPPORTED ->
+                            outcomeEval.rationale
+                        else -> classified.message
+                    }
                     val failedStep = startedStep.copy(
                         status = AgentStepStatus.FAILED,
                         errorCategory = classified.category,
@@ -514,7 +430,7 @@ class AgentExecutionLoop(
                         step = failedStep,
                         category = classified.category,
                         retryEligible = false,
-                        recoveryResult = if (uncertainCommit) "STOP_UNCERTAIN_DO_NOT_RETRY" else if (classified.shouldReplan) "REPLAN_CANDIDATE" else "FINAL_FAILURE",
+                        recoveryResult = if (uncertainCommit) "STOP_UNCERTAIN_DO_NOT_RETRY" else if (loopBlocked) "STOP_LOOP_GUARD" else if (classified.shouldReplan) "REPLAN_CANDIDATE" else "FINAL_FAILURE",
                         userMessage = failureMessage,
                         diagnosticDetail = verification.summary
                     )
@@ -526,80 +442,295 @@ class AgentExecutionLoop(
                         AgentBudgetManager.checkBeforeAiRequest(run.budgetLimits, usage) is BudgetCheckResult.WithinLimits
 
                     if (canReplan) {
-                        run = transitionRun(run, AgentTaskState.REPLANNING) ?: return agentRepository.getRun(runId)
-                        val updatedSteps = agentRepository.getSteps(runId)
-                        val workingCtx = workingContextProvider(updatedSteps)
-                        val outcome = replanner.replan(
-                            runId = runId,
-                            goal = originalGoal,
-                            currentPlanVersion = run.planVersion,
-                            existingSteps = updatedSteps,
+                        when (val replanStep = handleReplanAttempt(
+                            controller = controller,
+                            run = run,
+                            usage = usage,
+                            originalGoal = originalGoal,
+                            originalCriteria = originalCriteria,
                             failedStep = failedStep,
-                            error = classified,
-                            workingContext = workingCtx,
+                            classified = classified,
+                            workingContextProvider = workingContextProvider,
                             config = config,
-                            apiKey = apiKey,
-                            limits = run.budgetLimits
-                        )
-                        usage = usage.copy(
-                            replansUsed = usage.replansUsed + 1,
-                            aiRequestsUsed = usage.aiRequestsUsed + 1,
-                            tokensUsed = usage.tokensUsed + (
-                                (outcome as? AgentReplanOutcome.Revised)?.usage?.resolvedTotal() ?: 0
-                                )
-                        )
-                        if (outcome is AgentReplanOutcome.Revised) {
-                            val planSignature = computePlanSignature(outcome.plan.steps)
-                            if (controller.recordPlanSignatureAndCheckDuplicate(runId, planSignature)) {
-                                recordEvent(runId, "REPLAN_REJECTED_DUPLICATE", "Rejected identical repeated plan after failure.")
-                            } else {
-                                // Preserve all original completion criteria so replanning cannot weaken task goals.
-                                val mergedCriteria = (originalCriteria + outcome.plan.completionCriteria).distinct()
-                                val revisedSteps = outcome.plan.steps.map { s ->
-                                    s.copy(planVersion = outcome.plan.version)
-                                }
-                                val revisedKinds = revisedSteps.map {
-                                    com.example.agent.control.ControlPlaneProposal.inferActionKind(it.toolId, it.arguments)
-                                }.toSet()
-                                val revisedMaxRisk = revisedSteps.maxByOrNull { it.riskLevel.ordinal }?.riskLevel
-                                    ?: com.example.domain.model.ToolRiskLevel.LOW
-                                val policyValid = controller.syncPlanGeneration(
-                                    taskId = runId,
-                                    objective = originalGoal,
-                                    planVersion = outcome.plan.version,
-                                    stepIds = revisedSteps.map { it.stepId },
-                                    requiresFinalCommit = revisedKinds.any { it.isFinalCommit },
-                                    plannedActionKinds = revisedKinds,
-                                    maxRiskLevel = revisedMaxRisk,
-                                    maxIterations = run.budgetLimits.maxIterations,
-                                    maxDurationMs = run.budgetLimits.maxDurationMs
-                                )
-                                agentRepository.replaceSteps(runId, revisedSteps)
-                                val updatedRun = run.copy(
-                                    planVersion = outcome.plan.version,
-                                    planRationale = outcome.plan.rationale,
-                                    completionCriteria = mergedCriteria,
-                                    budgetUsage = usage,
-                                    updatedAt = clockFn()
-                                )
-                                run = transitionRun(updatedRun, AgentTaskState.PLAN_READY) ?: return agentRepository.getRun(runId)
-                                recordEvent(
-                                    runId,
-                                    "REPLAN_APPLIED",
-                                    "${outcome.changeSummary}${if (!policyValid) " (policy invalidated; fresh consent required)" else ""}",
-                                    outcome.plan.replanReason
-                                )
-                                onAuditLog("Agent Replanned", outcome.changeSummary, runId, false, null)
+                            apiKey = apiKey
+                        )) {
+                            is ReplanStepOutcome.Continue -> {
+                                run = replanStep.run
+                                usage = replanStep.usage
                                 continue
                             }
-                        } else if (outcome is AgentReplanOutcome.CannotReplan) {
-                            recordEvent(runId, "REPLAN_STOPPED", outcome.reason)
-                            run = run.copy(budgetUsage = usage)
-                            agentRepository.upsertRun(run)
+                            is ReplanStepOutcome.Stop -> return replanStep.run
+                            is ReplanStepOutcome.FallThrough -> {
+                                run = replanStep.run
+                                usage = replanStep.usage
+                            }
                         }
                     }
 
-                    return finalizeAndVerify(run.copy(budgetUsage = usage), agentRepository.getSteps(runId))
+                    return finalizeAndVerify(
+                        run.copy(budgetUsage = usage, stopReason = run.stopReason ?: failureMessage),
+                        agentRepository.getSteps(runId)
+                    )
+                }
+            }
+        }
+    }
+
+    private sealed interface AdmissionRejectionOutcome {
+        data object Continue : AdmissionRejectionOutcome
+        data class Stop(val run: AgentRun?) : AdmissionRejectionOutcome
+    }
+
+    private sealed interface ReplanStepOutcome {
+        data class Continue(val run: AgentRun, val usage: com.example.domain.model.AgentBudgetUsage) : ReplanStepOutcome
+        data class FallThrough(val run: AgentRun, val usage: com.example.domain.model.AgentBudgetUsage) : ReplanStepOutcome
+        data class Stop(val run: AgentRun?) : ReplanStepOutcome
+    }
+
+    private suspend fun handleAdmissionRejection(
+        controller: com.example.agent.control.AgentExecutionController,
+        run: AgentRun,
+        startedStep: AgentPlanStep,
+        readyStep: AgentPlanStep,
+        decision: com.example.agent.control.AdmissionDecision,
+        usage: com.example.domain.model.AgentBudgetUsage,
+        reobserveCounts: MutableMap<String, Int>,
+        isPauseRequested: () -> Boolean,
+        isCancelRequested: () -> Boolean
+    ): AdmissionRejectionOutcome {
+        val runId = run.id
+        recordEvent(runId, "ADMISSION_${decision.verdict.name}", "${readyStep.toolId}: ${decision.reason}", decision.ruleId)
+        return when (decision.verdict) {
+            com.example.agent.control.AdmissionVerdict.REQUIRE_CONFIRMATION -> {
+                agentRepository.upsertStep(
+                    startedStep.copy(
+                        status = AgentStepStatus.WAITING_FOR_APPROVAL,
+                        approvalStatus = AgentApprovalStatus.PENDING,
+                        errorDetail = decision.reason
+                    )
+                )
+                onAuditLog("Agent Approval Required", decision.reason, runId, false, null)
+                runCatching {
+                    notificationCoordinator?.notifyApprovalNeeded(
+                        taskTitle = run.goal.take(60),
+                        reason = decision.reason,
+                        agentRunId = runId
+                    )
+                }
+                AdmissionRejectionOutcome.Stop(transitionRun(run, AgentTaskState.WAITING_FOR_APPROVAL, stopReason = decision.reason))
+            }
+            com.example.agent.control.AdmissionVerdict.REOBSERVE -> {
+                val count = (reobserveCounts[readyStep.stepId] ?: 0) + 1
+                reobserveCounts[readyStep.stepId] = count
+                if (count <= MAX_REOBSERVE_ATTEMPTS) {
+                    recordEvent(
+                        runId,
+                        "REOBSERVE_RETRY",
+                        "Re-observing before ${readyStep.toolId} ($count/$MAX_REOBSERVE_ATTEMPTS): ${decision.reason}"
+                    )
+                    backoffDelayFn(150L)
+                    agentRepository.upsertStep(startedStep.copy(status = AgentStepStatus.PENDING))
+                    return AdmissionRejectionOutcome.Continue
+                }
+                val failure = emitStructuredFailure(
+                    controller = controller,
+                    run = run,
+                    step = startedStep,
+                    category = AgentErrorCategory.UNEXPECTED_RESULT,
+                    retryEligible = false,
+                    recoveryResult = "REOBSERVE_EXHAUSTED",
+                    userMessage = "Fresh screen observation remained unavailable after $count attempts: ${decision.reason}",
+                    diagnosticDetail = decision.ruleId
+                )
+                agentRepository.upsertStep(
+                    startedStep.copy(
+                        status = AgentStepStatus.FAILED,
+                        errorCategory = failure.category,
+                        errorDetail = failure.userMessage,
+                        verificationStatus = AgentVerificationStatus.UNVERIFIED,
+                        finishedAt = clockFn()
+                    )
+                )
+                AdmissionRejectionOutcome.Stop(
+                    finalizeAndVerify(run.copy(budgetUsage = usage, stopReason = failure.userMessage), agentRepository.getSteps(runId))
+                )
+            }
+            com.example.agent.control.AdmissionVerdict.BLOCKED_BY_CAPABILITY -> {
+                val capState = decision.metadata["capability_state"].orEmpty()
+                val verStatus = if (capState == "UNSUPPORTED") {
+                    AgentVerificationStatus.UNSUPPORTED
+                } else {
+                    AgentVerificationStatus.WAITING_FOR_PERMISSION
+                }
+                val setupAction = decision.metadata["setup_action"]
+                val userMsg = if (!setupAction.isNullOrBlank() && !decision.reason.contains(setupAction, ignoreCase = true)) {
+                    "${decision.reason} Next step: $setupAction"
+                } else {
+                    decision.reason
+                }
+                val failure = emitStructuredFailure(
+                    controller = controller,
+                    run = run,
+                    step = startedStep,
+                    category = AgentErrorCategory.MISSING_CAPABILITY_OR_PERMISSION,
+                    retryEligible = false,
+                    recoveryResult = "BLOCKED_BY_CAPABILITY",
+                    userMessage = userMsg,
+                    diagnosticDetail = "capability_state=$capState rule=${decision.ruleId}"
+                )
+                agentRepository.upsertStep(
+                    startedStep.copy(
+                        status = AgentStepStatus.FAILED,
+                        errorCategory = failure.category,
+                        errorDetail = failure.userMessage,
+                        verificationStatus = verStatus,
+                        finishedAt = clockFn()
+                    )
+                )
+                AdmissionRejectionOutcome.Stop(
+                    finalizeAndVerify(run.copy(budgetUsage = usage, stopReason = failure.userMessage), agentRepository.getSteps(runId))
+                )
+            }
+            else -> {
+                if (isCancelRequested() || decision.ruleId == "task_cancelled") {
+                    return AdmissionRejectionOutcome.Stop(finishAsCancelled(run, agentRepository.getSteps(runId)))
+                }
+                if (isPauseRequested() || decision.ruleId == "human_takeover_active") {
+                    return AdmissionRejectionOutcome.Stop(transitionRun(run, AgentTaskState.PAUSED, stopReason = decision.reason))
+                }
+                val failure = emitStructuredFailure(
+                    controller = controller,
+                    run = run,
+                    step = startedStep,
+                    category = AgentErrorCategory.UNEXPECTED_RESULT,
+                    retryEligible = false,
+                    recoveryResult = decision.verdict.name,
+                    userMessage = decision.reason,
+                    diagnosticDetail = decision.ruleId
+                )
+                agentRepository.upsertStep(
+                    startedStep.copy(
+                        status = AgentStepStatus.FAILED,
+                        errorCategory = failure.category,
+                        errorDetail = failure.userMessage,
+                        verificationStatus = AgentVerificationStatus.FAILED,
+                        finishedAt = clockFn()
+                    )
+                )
+                AdmissionRejectionOutcome.Stop(
+                    finalizeAndVerify(run.copy(budgetUsage = usage, stopReason = failure.userMessage), agentRepository.getSteps(runId))
+                )
+            }
+        }
+    }
+
+    private suspend fun handleReplanAttempt(
+        controller: com.example.agent.control.AgentExecutionController,
+        run: AgentRun,
+        usage: com.example.domain.model.AgentBudgetUsage,
+        originalGoal: String,
+        originalCriteria: List<String>,
+        failedStep: AgentPlanStep,
+        classified: ClassifiedAgentError,
+        workingContextProvider: suspend (List<AgentPlanStep>) -> String,
+        config: AiProviderConfig,
+        apiKey: String?
+    ): ReplanStepOutcome {
+        val runId = run.id
+        val replanningRun = transitionRun(run, AgentTaskState.REPLANNING)
+            ?: return ReplanStepOutcome.Stop(agentRepository.getRun(runId))
+        val updatedSteps = agentRepository.getSteps(runId)
+        val workingCtx = workingContextProvider(updatedSteps)
+        val outcome = replanner.replan(
+            runId = runId,
+            goal = originalGoal,
+            currentPlanVersion = replanningRun.planVersion,
+            existingSteps = updatedSteps,
+            failedStep = failedStep,
+            error = classified,
+            workingContext = workingCtx,
+            config = config,
+            apiKey = apiKey,
+            limits = replanningRun.budgetLimits
+        )
+        val tokensConsumed = when (outcome) {
+            is AgentReplanOutcome.Revised -> outcome.usage?.resolvedTotal() ?: 0
+            is AgentReplanOutcome.CannotReplan -> outcome.usage?.resolvedTotal() ?: 0
+        }
+        val newUsage = usage.copy(
+            replansUsed = usage.replansUsed + 1,
+            aiRequestsUsed = usage.aiRequestsUsed + 1,
+            tokensUsed = usage.tokensUsed + tokensConsumed
+        )
+        val postReplanBudget = AgentBudgetManager.checkBeforeIteration(replanningRun.budgetLimits, newUsage)
+        return when (outcome) {
+            is AgentReplanOutcome.Revised -> {
+                val planSignature = computePlanSignature(outcome.plan.steps)
+                if (controller.recordPlanSignatureAndCheckDuplicate(runId, planSignature)) {
+                    val dupReason = "Stopped because replanning generated the same plan without new progress."
+                    recordEvent(runId, "REPLAN_REJECTED_DUPLICATE", dupReason)
+                    ReplanStepOutcome.Stop(
+                        finalizeAndVerify(
+                            replanningRun.copy(budgetUsage = newUsage, stopReason = dupReason),
+                            agentRepository.getSteps(runId)
+                        )
+                    )
+                } else {
+                    val mergedCriteria = (originalCriteria + outcome.plan.completionCriteria).distinct()
+                    val revisedSteps = outcome.plan.steps.map { s -> s.copy(planVersion = outcome.plan.version) }
+                    val revisedKinds = revisedSteps.map {
+                        com.example.agent.control.ControlPlaneProposal.inferActionKind(it.toolId, it.arguments)
+                    }.toSet()
+                    val revisedMaxRisk = revisedSteps.maxByOrNull { it.riskLevel.ordinal }?.riskLevel
+                        ?: com.example.domain.model.ToolRiskLevel.LOW
+                    val policyValid = controller.syncPlanGeneration(
+                        taskId = runId,
+                        objective = originalGoal,
+                        planVersion = outcome.plan.version,
+                        stepIds = revisedSteps.map { it.stepId },
+                        requiresFinalCommit = revisedKinds.any { it.isFinalCommit },
+                        plannedActionKinds = revisedKinds,
+                        maxRiskLevel = revisedMaxRisk,
+                        maxIterations = replanningRun.budgetLimits.maxIterations,
+                        maxDurationMs = replanningRun.budgetLimits.maxDurationMs
+                    )
+                    agentRepository.replaceSteps(runId, revisedSteps)
+                    val updatedRun = replanningRun.copy(
+                        planVersion = outcome.plan.version,
+                        planRationale = outcome.plan.rationale,
+                        completionCriteria = mergedCriteria,
+                        budgetUsage = newUsage,
+                        updatedAt = clockFn()
+                    )
+                    if (postReplanBudget is BudgetCheckResult.Exhausted) {
+                        return ReplanStepOutcome.Stop(pauseForBudgetExhausted(updatedRun, revisedSteps, postReplanBudget))
+                    }
+                    val readyRun = transitionRun(updatedRun, AgentTaskState.PLAN_READY)
+                        ?: return ReplanStepOutcome.Stop(agentRepository.getRun(runId))
+                    recordEvent(
+                        runId,
+                        "REPLAN_APPLIED",
+                        "${outcome.changeSummary}${if (!policyValid) " (policy invalidated; fresh consent required)" else ""}",
+                        outcome.plan.replanReason
+                    )
+                    onAuditLog("Agent Replanned", outcome.changeSummary, runId, false, null)
+                    ReplanStepOutcome.Continue(readyRun, newUsage)
+                }
+            }
+            is AgentReplanOutcome.CannotReplan -> {
+                recordEvent(runId, "REPLAN_STOPPED", outcome.reason)
+                if (postReplanBudget is BudgetCheckResult.Exhausted) {
+                    ReplanStepOutcome.Stop(
+                        pauseForBudgetExhausted(
+                            replanningRun.copy(budgetUsage = newUsage),
+                            agentRepository.getSteps(runId),
+                            postReplanBudget
+                        )
+                    )
+                } else {
+                    val saved = replanningRun.copy(budgetUsage = newUsage, stopReason = outcome.reason)
+                    agentRepository.upsertRun(saved)
+                    ReplanStepOutcome.FallThrough(saved, newUsage)
                 }
             }
         }
@@ -651,31 +782,76 @@ class AgentExecutionLoop(
                 "${s.toolId}:${s.arguments.entries.sortedBy { it.key }.joinToString("&") { "${it.key}=${it.value.trim().lowercase()}" }}"
             }
 
+    private suspend fun pauseForBudgetExhausted(
+        run: AgentRun,
+        steps: List<AgentPlanStep>,
+        budgetCheck: BudgetCheckResult.Exhausted
+    ): AgentRun {
+        val verification = AgentResultVerifier.verify(run, steps)
+        val pausedCandidate = run.copy(
+            state = AgentTaskState.PAUSED,
+            stopReason = budgetCheck.reason,
+            updatedAt = clockFn()
+        )
+        val synthesized = AgentResponseSynthesizer.synthesize(
+            run = pausedCandidate,
+            steps = steps,
+            verification = verification,
+            terminalState = AgentTaskState.PAUSED
+        )
+        val paused = pausedCandidate.copy(
+            verificationStatus = verification.status,
+            finalReportSummary = synthesized,
+            updatedAt = clockFn()
+        )
+        agentRepository.upsertRun(paused)
+        recordEvent(run.id, "BUDGET_EXHAUSTED", budgetCheck.reason, budgetCheck.limitName)
+        onAuditLog("Agent Budget Limit", budgetCheck.reason, run.id, true, budgetCheck.reason)
+        return paused
+    }
+
     private suspend fun finalizeAndVerify(run: AgentRun, steps: List<AgentPlanStep>): AgentRun {
         val verifying = transitionRun(run, AgentTaskState.VERIFYING) ?: run
         val verification = AgentResultVerifier.verify(verifying, steps)
+        val failedSteps = steps.filter { it.status == AgentStepStatus.FAILED }
+        val allFailedWaitingPermission = failedSteps.isNotEmpty() &&
+            failedSteps.all { it.verificationStatus == AgentVerificationStatus.WAITING_FOR_PERMISSION }
         val hasNonTerminalSteps = steps.any { !it.status.isTerminal }
-        val terminalState = when (verification.status) {
-            AgentVerificationStatus.VERIFIED_SUCCESS ->
-                if (hasNonTerminalSteps) AgentTaskState.PARTIALLY_COMPLETED else AgentTaskState.COMPLETED
-            AgentVerificationStatus.WAITING_FOR_USER_INTERACTION -> AgentTaskState.WAITING_FOR_USER_INTERACTION
-            AgentVerificationStatus.COMPLETED_UNVERIFIED -> AgentTaskState.PARTIALLY_COMPLETED
-            AgentVerificationStatus.PARTIAL -> AgentTaskState.PARTIALLY_COMPLETED
-            AgentVerificationStatus.FAILED,
-            AgentVerificationStatus.UNSUPPORTED -> AgentTaskState.FAILED
-            AgentVerificationStatus.WAITING_FOR_APPROVAL -> AgentTaskState.WAITING_FOR_APPROVAL
-            AgentVerificationStatus.WAITING_FOR_PERMISSION -> AgentTaskState.PAUSED
-            AgentVerificationStatus.CANCELLED -> AgentTaskState.CANCELLED
-            AgentVerificationStatus.UNVERIFIABLE,
-            AgentVerificationStatus.UNVERIFIED -> AgentTaskState.PARTIALLY_COMPLETED
+        val terminalState = when {
+            allFailedWaitingPermission -> AgentTaskState.PAUSED
+            else -> when (verification.status) {
+                AgentVerificationStatus.VERIFIED_SUCCESS ->
+                    if (hasNonTerminalSteps) AgentTaskState.PARTIALLY_COMPLETED else AgentTaskState.COMPLETED
+                AgentVerificationStatus.WAITING_FOR_USER_INTERACTION -> AgentTaskState.WAITING_FOR_USER_INTERACTION
+                AgentVerificationStatus.COMPLETED_UNVERIFIED -> AgentTaskState.PARTIALLY_COMPLETED
+                AgentVerificationStatus.PARTIAL -> AgentTaskState.PARTIALLY_COMPLETED
+                AgentVerificationStatus.FAILED,
+                AgentVerificationStatus.UNSUPPORTED -> AgentTaskState.FAILED
+                AgentVerificationStatus.WAITING_FOR_APPROVAL -> AgentTaskState.WAITING_FOR_APPROVAL
+                AgentVerificationStatus.WAITING_FOR_PERMISSION -> AgentTaskState.PAUSED
+                AgentVerificationStatus.CANCELLED -> AgentTaskState.CANCELLED
+                AgentVerificationStatus.UNVERIFIABLE,
+                AgentVerificationStatus.UNVERIFIED -> AgentTaskState.PARTIALLY_COMPLETED
+            }
         }
-        val report = AgentResultVerifier.buildFinalReport(verifying, steps, verification, terminalState)
-        val synthesized = AgentResponseSynthesizer.synthesize(verifying, steps, verification, terminalState)
-        val finished = verifying.copy(
+        val effectiveVerificationStatus = if (allFailedWaitingPermission) {
+            AgentVerificationStatus.WAITING_FOR_PERMISSION
+        } else {
+            verification.status
+        }
+        val effectiveStopReason = if (terminalState == AgentTaskState.COMPLETED) {
+            null
+        } else {
+            verifying.stopReason?.takeIf { it.isNotBlank() } ?: verification.summary
+        }
+        val verifyingWithReason = verifying.copy(stopReason = effectiveStopReason)
+        val report = AgentResultVerifier.buildFinalReport(verifyingWithReason, steps, verification, terminalState)
+        val synthesized = AgentResponseSynthesizer.synthesize(verifyingWithReason, steps, verification, terminalState)
+        val finished = verifyingWithReason.copy(
             state = terminalState,
-            verificationStatus = verification.status,
+            verificationStatus = effectiveVerificationStatus,
             finalReportSummary = synthesized,
-            stopReason = if (terminalState == AgentTaskState.COMPLETED) null else verification.summary,
+            stopReason = effectiveStopReason,
             updatedAt = clockFn()
         )
         agentRepository.upsertRun(finished)
@@ -686,7 +862,7 @@ class AgentExecutionLoop(
             report.headline,
             run.id,
             terminalState == AgentTaskState.FAILED,
-            if (terminalState == AgentTaskState.FAILED) verification.summary else null
+            if (terminalState == AgentTaskState.FAILED) effectiveStopReason else null
         )
         runCatching { onRunVerifiedForMemory?.invoke(finished, steps, verification) }
         return finished
@@ -750,6 +926,7 @@ class AgentExecutionLoop(
     companion object {
         const val APPROVED_FINGERPRINT_KEY = "_approved_fingerprint"
         private const val MAX_REOBSERVE_ATTEMPTS = 2
+        private const val MAX_CONSECUTIVE_FAILURES = 3
 
         private val INTENT_HANDOFF_TOOL_IDS = setOf(
             "device_actions",

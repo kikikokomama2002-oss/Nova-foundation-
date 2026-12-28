@@ -27,7 +27,9 @@ data class AdmissionContext(
 class AgentActionAdmission(
     private val maxIdenticalAttempts: Int = 2,
     private val maxAppReopensWithoutProgress: Int = 2,
-    private val observationMaxAgeMs: Long = AndroidAgentObservation.DEFAULT_MAX_AGE_MS
+    private val observationMaxAgeMs: Long = AndroidAgentObservation.DEFAULT_MAX_AGE_MS,
+    private val maxConsecutiveFailures: Int = 3,
+    private val maxConsecutiveIdenticalCalls: Int = 2
 ) {
 
     fun evaluate(
@@ -103,13 +105,16 @@ class AgentActionAdmission(
 
         // 5. Device capability negotiation
         val capAssessment = ctx.capabilities?.assessmentForTool(proposal.toolId)
-        if (capAssessment != null && !capAssessment.backendExecutable) {
+        if (capAssessment != null && capAssessment.backendExecutable) {
+            ctx.ledger.clearPermissionBlocker(capAssessment.capabilityId)
+        } else if (capAssessment != null && !capAssessment.backendExecutable) {
             // Allow read-only status/test probes when registered
             val isReadOnlyStatusProbe = proposal.toolId == "ui_automation" &&
                 proposal.arguments["action"]?.lowercase() == "status"
             val isShizukuStatusProbe = proposal.toolId in setOf("shizuku_status", "shizuku_environment") &&
                 proposal.arguments["action"]?.lowercase() in setOf("", "status", "capabilities")
             if (!isReadOnlyStatusProbe && !isShizukuStatusProbe) {
+                val newlyBlocked = ctx.ledger.recordPermissionBlocker(capAssessment.capabilityId)
                 return AdmissionDecision(
                     verdict = AdmissionVerdict.BLOCKED_BY_CAPABILITY,
                     reason = capAssessment.summary,
@@ -117,7 +122,9 @@ class AgentActionAdmission(
                     shouldPauseForUser = capAssessment.state == RuntimeCapabilityState.NEEDS_USER_PERMISSION ||
                         capAssessment.state == RuntimeCapabilityState.NEEDS_SERVICE_CONNECTION,
                     metadata = buildMap {
+                        put("capability_id", capAssessment.capabilityId)
                         put("capability_state", capAssessment.state.name)
+                        put("repeated_permission_request", (!newlyBlocked).toString())
                         capAssessment.missingRequirement?.let { put("missing_requirement", it) }
                         capAssessment.setupAction?.let { put("setup_action", it) }
                     }
@@ -232,6 +239,26 @@ class AgentActionAdmission(
             )
         }
 
+        val consecutiveSame = ctx.ledger.consecutiveIdenticalSignatures(signature)
+        if (consecutiveSame >= maxConsecutiveIdenticalCalls) {
+            return AdmissionDecision(
+                verdict = AdmissionVerdict.REPLAN,
+                reason = "Loop guard triggered: $consecutiveSame consecutive identical tool calls without verified progress.",
+                ruleId = "consecutive_identical_calls",
+                loopDetected = true
+            )
+        }
+
+        val consecutiveFailures = ctx.ledger.consecutiveFailedAttempts()
+        if (consecutiveFailures >= maxConsecutiveFailures) {
+            return AdmissionDecision(
+                verdict = AdmissionVerdict.REPLAN,
+                reason = "Loop guard triggered: $consecutiveFailures consecutive failed attempts without progress.",
+                ruleId = "consecutive_failure_limit",
+                loopDetected = true
+            )
+        }
+
         // Reopening the same app repeatedly without progress
         if (proposal.actionKind == ActionKind.OPEN_APP) {
             val reopenCount = priorForSig.count { it.admissionVerdict == AdmissionVerdict.ALLOW }
@@ -276,11 +303,14 @@ class AgentActionAdmission(
                         (proposal.actionKind.isFinalCommit && proposal.actionKind.isPotentiallyIrreversible) ||
                         policyDecision.ruleId in setOf("objective_changed", "policy_cancelled", "policy_expired", "sensitive_requires_fresh_consent", "outside_policy_scope")
                     if (mustConfirm && !fingerprintMatches) {
+                        val approvalKey = proposal.currentFingerprint ?: "${proposal.stepId}:${proposal.actionSignature()}"
+                        val newlyRequested = ctx.ledger.recordApprovalRequest(approvalKey)
                         return AdmissionDecision(
                             verdict = AdmissionVerdict.REQUIRE_CONFIRMATION,
                             reason = policyDecision.reason,
                             ruleId = policyDecision.ruleId,
-                            shouldPauseForUser = true
+                            shouldPauseForUser = true,
+                            metadata = mapOf("repeated_approval_request" to (!newlyRequested).toString())
                         )
                     }
                 }
@@ -295,11 +325,14 @@ class AgentActionAdmission(
                 (proposal.actionKind.isFinalCommit && proposal.actionKind.isPotentiallyIrreversible)
 
             if (needsConfirmation && !fingerprintMatches) {
+                val approvalKey = proposal.currentFingerprint ?: "${proposal.stepId}:${proposal.actionSignature()}"
+                val newlyRequested = ctx.ledger.recordApprovalRequest(approvalKey)
                 return AdmissionDecision(
                     verdict = AdmissionVerdict.REQUIRE_CONFIRMATION,
                     reason = "Action \"${proposal.description}\" (${proposal.actionKind.name}) requires explicit user approval matching current parameters.",
                     ruleId = "confirmation_required",
-                    shouldPauseForUser = true
+                    shouldPauseForUser = true,
+                    metadata = mapOf("repeated_approval_request" to (!newlyRequested).toString())
                 )
             }
         }

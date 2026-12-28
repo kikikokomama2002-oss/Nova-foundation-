@@ -334,6 +334,28 @@ class AgentOrchestrator(
         if (run.state.isTerminal) return run
         pauseFlags[runId] = false
         cancelFlags[runId] = false
+        // Reset only permission-blocked steps so a newly granted permission allows resuming
+        // without replaying already completed steps.
+        val currentSteps = agentRepository.getSteps(runId)
+        val blockedSteps = currentSteps.filter {
+            it.status == AgentStepStatus.FAILED &&
+                it.verificationStatus == AgentVerificationStatus.WAITING_FOR_PERMISSION
+        }
+        if (blockedSteps.isNotEmpty()) {
+            blockedSteps.forEach { step ->
+                agentRepository.upsertStep(
+                    step.copy(
+                        status = AgentStepStatus.PENDING,
+                        errorCategory = null,
+                        errorDetail = null,
+                        verificationStatus = AgentVerificationStatus.UNVERIFIED,
+                        finishedAt = null
+                    )
+                )
+            }
+            controlPlaneController?.clearPermissionBlockers(runId)
+            logEvent(runId, "PERMISSION_RESUME_CHECK", "Re-checking ${blockedSteps.size} permission-blocked step(s) while preserving completed work.")
+        }
         return executionLoop.runLoop(
             runId = runId,
             config = config,

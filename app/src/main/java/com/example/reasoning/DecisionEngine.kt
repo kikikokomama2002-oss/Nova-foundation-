@@ -204,11 +204,7 @@ class DecisionEngine(
 
             is ToolExecutionResult.MissingPermission -> StepOutcomeEvaluation(
                 stepId = executedStep.stepId,
-                decision = if (AgentBudgetManager.canReplan(usage.replansUsed, limits)) {
-                    StepEvaluationDecision.REPLAN_WITH_ALTERNATIVE
-                } else {
-                    StepEvaluationDecision.STOP_UNSUPPORTED
-                },
+                decision = StepEvaluationDecision.STOP_UNSUPPORTED,
                 goalAlignmentMet = false,
                 expectedVsActualMatch = false,
                 missingOrAmbiguousInfo = result.detail,

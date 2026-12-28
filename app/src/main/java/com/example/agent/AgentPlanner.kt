@@ -305,7 +305,9 @@ class AgentPlanner(
         val steps = mutableListOf<AgentPlanStep>()
         for (i in 0 until stepsArr.length()) {
             val item = stepsArr.getJSONObject(i)
-            val stepId = item.optString("step_id", "step_${planVersion}_${i + 1}").trim()
+            val stepId = item.optString("step_id", "").trim()
+                .ifEmpty { item.optString("id", "").trim() }
+                .ifEmpty { "step_${planVersion}_${i + 1}" }
             val toolId = item.optString("tool_id", "").trim()
             val description = item.optString("description", "").trim()
             val objective = item.optString("objective", description).trim()

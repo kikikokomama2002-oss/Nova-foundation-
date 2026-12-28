@@ -86,6 +86,8 @@ class TaskLedger(
     private val verificationEvidence = ArrayDeque<VerificationEvidence>()
     private val recoveryHistory = ArrayDeque<LedgerRecoveryEntry>()
     private val confirmationHistory = ArrayDeque<LedgerConfirmationEntry>()
+    private val requestedPermissionBlockers = linkedSetOf<String>()
+    private val requestedApprovalFingerprints = linkedSetOf<String>()
 
     fun recordTransition(to: ControlPlaneTaskState, reason: String, nowMs: Long) {
         val from = currentState
@@ -186,6 +188,60 @@ class TaskLedger(
 
     fun attemptsForStep(stepId: String): List<LedgerActionEntry> =
         actionHistory.filter { it.stepId == stepId }
+
+    fun recordPermissionBlocker(blockerKey: String): Boolean =
+        requestedPermissionBlockers.add(blockerKey.trim().lowercase())
+
+    fun hasPermissionBlocker(blockerKey: String): Boolean =
+        blockerKey.trim().lowercase() in requestedPermissionBlockers
+
+    fun clearPermissionBlocker(blockerKey: String) {
+        requestedPermissionBlockers.remove(blockerKey.trim().lowercase())
+    }
+
+    fun clearAllPermissionBlockers() {
+        requestedPermissionBlockers.clear()
+    }
+
+    fun recordApprovalRequest(fingerprint: String): Boolean =
+        requestedApprovalFingerprints.add(fingerprint.trim())
+
+    fun hasApprovalRequest(fingerprint: String): Boolean =
+        fingerprint.trim() in requestedApprovalFingerprints
+
+    fun clearApprovalRequest(fingerprint: String) {
+        requestedApprovalFingerprints.remove(fingerprint.trim())
+    }
+
+    fun consecutiveFailedAttempts(): Int {
+        var count = 0
+        for (idx in actionHistory.lastIndex downTo 0) {
+            val entry = actionHistory[idx]
+            if (entry.admissionVerdict != AdmissionVerdict.ALLOW) continue
+            if (entry.verificationState == ActionVerificationState.FAILED) {
+                count++
+            } else {
+                break
+            }
+        }
+        return count
+    }
+
+    fun consecutiveIdenticalSignatures(signature: String): Int {
+        var count = 0
+        for (idx in actionHistory.lastIndex downTo 0) {
+            val entry = actionHistory[idx]
+            if (entry.admissionVerdict != AdmissionVerdict.ALLOW) continue
+            if (entry.actionSignature == signature &&
+                entry.verificationState != ActionVerificationState.VERIFIED
+            ) {
+                count++
+            } else {
+                break
+            }
+        }
+        return count
+    }
 
     fun hasUncertainCommitAttempt(): Boolean =
         actionHistory.any {

@@ -1,5 +1,7 @@
 package com.example.presentation.chat
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -30,6 +32,8 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
@@ -71,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -88,6 +93,7 @@ import com.example.presentation.components.NovaTopBar
 import com.example.presentation.components.StatusPill
 import com.example.presentation.components.StatusTone
 import com.example.presentation.components.novaAmbientBackdrop
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -102,6 +108,8 @@ fun ChatScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val copiedLabel = stringResource(R.string.message_copied)
     var showHistorySheet by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
@@ -334,12 +342,26 @@ fun ChatScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         items(state.messages, key = { it.id }) { message ->
+                            val copyableText = remember(message.content, message.errorMessage, message.role) {
+                                if (message.role == ChatRole.ASSISTANT) buildCopyableMessageText(message) else ""
+                            }
                             ChatMessageBubble(
                                 message = message,
                                 canEdit = message.role == ChatRole.USER && !state.isStreaming,
                                 canRetry = state.canRetryLast && message.deliveryState == MessageDeliveryState.ERROR,
+                                canCopy = message.role == ChatRole.ASSISTANT &&
+                                    copyableText.isNotBlank() &&
+                                    message.deliveryState != MessageDeliveryState.STREAMING,
                                 onEdit = { viewModel.beginEditMessage(message) },
-                                onRetry = { viewModel.retryLastPrompt() }
+                                onRetry = { viewModel.retryLastPrompt() },
+                                onCopy = {
+                                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                    clipboard?.setPrimaryClip(ClipData.newPlainText("NOVA message", copyableText))
+                                    scope.launch {
+                                        snackbarHostState.currentSnackbarData?.dismiss()
+                                        snackbarHostState.showSnackbar(copiedLabel)
+                                    }
+                                }
                             )
                         }
                     }
@@ -727,18 +749,62 @@ fun ChatToolActionCard(
     }
 }
 
+private val HIDDEN_REASONING_BLOCK_REGEX = Regex(
+    """(?is)<(thought|reasoning|internal_reasoning)>.*?</\1>"""
+)
+
+private val INTERNAL_METADATA_LINE_REGEX = Regex(
+    """(?i)^\s*(?:[•\-]\s*)?(?:cp_(?:observation|dispatch|backend|verification|action_kind)[a-z_]*|_approved_fingerprint|\[internal_debug\]|\[internal_meta\]|execution_source\s*:).*$"""
+)
+
+/**
+ * Produces the exact user-facing text to copy for an Agent message.
+ * Preserves full length and formatting while excluding hidden reasoning blocks
+ * and internal execution/tool metadata.
+ */
+fun buildCopyableMessageText(message: ChatMessage): String {
+    val cleanContent = stripInternalMessageMetadata(message.content)
+    val cleanError = message.errorMessage?.let(::stripInternalMessageMetadata).orEmpty()
+    return when {
+        cleanContent.isNotBlank() && cleanError.isNotBlank() &&
+            !cleanContent.contains(cleanError, ignoreCase = true) ->
+            "$cleanContent\n\n$cleanError"
+        cleanContent.isNotBlank() -> cleanContent
+        else -> cleanError
+    }
+}
+
+private fun stripInternalMessageMetadata(raw: String): String {
+    if (raw.isEmpty()) return ""
+    val withoutBlocks = HIDDEN_REASONING_BLOCK_REGEX.replace(raw, "")
+    val filteredLines = withoutBlocks
+        .lines()
+        .filterNot { INTERNAL_METADATA_LINE_REGEX.matches(it) }
+    return filteredLines.joinToString("\n").trim()
+}
+
 @Composable
 private fun ChatMessageBubble(
     message: ChatMessage,
     canEdit: Boolean,
     canRetry: Boolean,
+    canCopy: Boolean,
     onEdit: () -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onCopy: () -> Unit
 ) {
     val isUser = message.role == ChatRole.USER
     val isSystem = message.role == ChatRole.SYSTEM
     val isError = message.deliveryState == MessageDeliveryState.ERROR
     val isCancelled = message.deliveryState == MessageDeliveryState.CANCELLED
+    var justCopied by remember(message.id) { mutableStateOf(false) }
+
+    LaunchedEffect(justCopied) {
+        if (justCopied) {
+            delay(2_000L)
+            justCopied = false
+        }
+    }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -860,24 +926,64 @@ private fun ChatMessageBubble(
             }
         }
 
-        if (canEdit) {
-            TextButton(
-                onClick = onEdit,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                modifier = Modifier.testTag("chat_edit_message_${message.id}")
+        if (canEdit || canCopy) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = Icons.Outlined.Edit,
-                    contentDescription = "Edit message",
-                    tint = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.size(14.dp)
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = "Edit",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.secondary
-                )
+                if (canCopy) {
+                    TextButton(
+                        onClick = {
+                            onCopy()
+                            justCopied = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("chat_copy_message_${message.id}")
+                    ) {
+                        Icon(
+                            imageVector = if (justCopied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                            contentDescription = stringResource(
+                                if (justCopied) R.string.cd_message_copied else R.string.cd_copy_message
+                            ),
+                            tint = if (justCopied) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(
+                                if (justCopied) R.string.message_copied else R.string.copy_message
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (justCopied) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
+                if (canEdit) {
+                    TextButton(
+                        onClick = onEdit,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("chat_edit_message_${message.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Edit,
+                            contentDescription = "Edit message",
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Edit",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                }
             }
         }
     }

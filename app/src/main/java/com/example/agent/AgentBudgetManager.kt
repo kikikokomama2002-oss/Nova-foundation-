@@ -36,19 +36,19 @@ object AgentBudgetManager {
                 limitName = "maxDurationMs"
             )
         }
-        if (usage.aiRequestsUsed > limits.maxAiRequests) {
+        if (usage.aiRequestsUsed >= limits.maxAiRequests) {
             return BudgetCheckResult.Exhausted(
                 reason = "Reached maximum AI requests (${limits.maxAiRequests}).",
                 limitName = "maxAiRequests"
             )
         }
-        if (usage.tokensUsed > limits.maxTotalTokens) {
+        if (usage.tokensUsed >= limits.maxTotalTokens) {
             return BudgetCheckResult.Exhausted(
                 reason = "Reached maximum token budget (${limits.maxTotalTokens} tokens).",
                 limitName = "maxTotalTokens"
             )
         }
-        if (usage.estimatedCostUsd > limits.maxEstimatedCostUsd) {
+        if (usage.estimatedCostUsd >= limits.maxEstimatedCostUsd) {
             return BudgetCheckResult.Exhausted(
                 reason = "Reached maximum estimated usage cost ($${String.format("%.2f", limits.maxEstimatedCostUsd)}).",
                 limitName = "maxEstimatedCostUsd"

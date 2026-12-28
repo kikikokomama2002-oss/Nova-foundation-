@@ -130,6 +130,7 @@ class ChatViewModel(
     private var activeAgentJob: Job? = null
     private val activeRequestToken = AtomicLong(0L)
     private var reportedTerminalAgentRunIds = mutableSetOf<String>()
+    private var reportedAgentOutcomeKeys = mutableSetOf<String>()
     private var activeAssistantId: String? = null
     private var activeAssistantTimestamp: Long = 0L
     private var activeConversationForStream: String? = null
@@ -552,10 +553,21 @@ class ChatViewModel(
         run: AgentRun,
         config: AiProviderConfig
     ) {
-        if (!run.state.isTerminal) return
-        if (!reportedTerminalAgentRunIds.add(run.id)) return
-        val summary = run.finalReportSummary?.ifBlank { null }
-            ?: "Agent run finished (${run.state.label})."
+        val isBlockedOrWaiting = run.state == com.example.domain.model.AgentTaskState.WAITING_FOR_APPROVAL ||
+            run.state == com.example.domain.model.AgentTaskState.WAITING_FOR_USER_INTERACTION ||
+            (run.state == com.example.domain.model.AgentTaskState.PAUSED && !run.stopReason.isNullOrBlank())
+        if (!run.state.isTerminal && !isBlockedOrWaiting) return
+
+        val dedupeKey = if (run.state.isTerminal) {
+            "${run.id}:TERMINAL"
+        } else {
+            "${run.id}:${run.state.name}:${run.stopReason.orEmpty().trim().lowercase()}"
+        }
+        if (run.state.isTerminal && !reportedTerminalAgentRunIds.add(run.id)) return
+        if (!reportedAgentOutcomeKeys.add(dedupeKey)) return
+
+        val summary = run.finalReportSummary?.takeIf { it.isNotBlank() }
+            ?: buildFallbackOutcomeMessage(run)
         val maxTs = conversationRepository.getMessagesSnapshot(conversationId).maxOfOrNull { it.timestamp } ?: 0L
         conversationRepository.upsertMessage(
             ChatMessage(
@@ -573,6 +585,19 @@ class ChatViewModel(
                 providerUsed = run.providerType ?: config.providerType
             )
         )
+    }
+
+    private fun buildFallbackOutcomeMessage(run: AgentRun): String {
+        val reason = run.stopReason?.takeIf { it.isNotBlank() }
+        return when (run.state) {
+            com.example.domain.model.AgentTaskState.WAITING_FOR_APPROVAL ->
+                "Paused for approval: ${reason ?: "Review and approve or deny the pending step to continue."}"
+            com.example.domain.model.AgentTaskState.WAITING_FOR_USER_INTERACTION ->
+                "Action waiting for your input: ${reason ?: "Complete the final action directly in the target app."}"
+            com.example.domain.model.AgentTaskState.PAUSED ->
+                "Task paused: ${reason ?: "Address the blocker above, then tap Resume to continue."}"
+            else -> reason ?: "Agent run finished (${run.state.label})."
+        }
     }
 
     private suspend fun executeAssistantTurn(

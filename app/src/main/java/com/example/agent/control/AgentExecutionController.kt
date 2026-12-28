@@ -151,6 +151,10 @@ class AgentExecutionController(
         session.isHumanTakeover = false
     }
 
+    fun clearPermissionBlockers(taskId: String) {
+        sessions[taskId]?.ledger?.clearAllPermissionBlockers()
+    }
+
     fun recordAndShouldEmitFailure(event: StructuredFailureEvent): Boolean =
         failureDeduplicator.recordAndShouldEmitToUi(event)
 

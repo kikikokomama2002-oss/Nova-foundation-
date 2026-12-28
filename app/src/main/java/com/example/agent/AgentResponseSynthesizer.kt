@@ -63,19 +63,32 @@ object AgentResponseSynthesizer {
 
         val completed = steps.filter { it.status == AgentStepStatus.COMPLETED }
         val failed = steps.filter { it.status == AgentStepStatus.FAILED }
+        val remaining = steps.filter {
+            it.status in setOf(
+                AgentStepStatus.PENDING,
+                AgentStepStatus.WAITING_FOR_APPROVAL,
+                AgentStepStatus.RUNNING,
+                AgentStepStatus.RETRYING,
+                AgentStepStatus.UNCERTAIN_AFTER_RESTART
+            )
+        }
+        val stopReason = run.stopReason?.takeIf { it.isNotBlank() }
 
-        // Single-step clean direct result with all actual values preserved
-        if (completed.size == 1 && failed.isEmpty()) {
+        // Single-step clean direct result with all actual values preserved when truly completed
+        if (terminalState == AgentTaskState.COMPLETED && completed.size == 1 && failed.isEmpty() && remaining.isEmpty()) {
+            return formatSingleStepResult(completed.first())
+        }
+        if (completed.size == 1 && failed.isEmpty() && remaining.isEmpty() && stopReason == null) {
             return formatSingleStepResult(completed.first())
         }
 
-        // Multi-step grounded synthesis preserving confirmed vs unverified vs failed steps
+        // Multi-step / blocked grounded synthesis preserving confirmed vs unverified vs failed vs remaining steps
         return buildString {
             if (completed.isNotEmpty()) {
                 val verified = completed.filter { it.verificationStatus == AgentVerificationStatus.VERIFIED_SUCCESS }
                 val unverified = completed.filter { it.verificationStatus != AgentVerificationStatus.VERIFIED_SUCCESS }
 
-                if (verified.isNotEmpty() && (unverified.isNotEmpty() || failed.isNotEmpty())) {
+                if (verified.isNotEmpty() && (unverified.isNotEmpty() || failed.isNotEmpty() || remaining.isNotEmpty())) {
                     appendLine("Confirmed results:")
                     verified.forEach { appendLine(formatSingleStepResult(it)) }
                 } else if (verified.isNotEmpty()) {
@@ -87,7 +100,7 @@ object AgentResponseSynthesizer {
 
                 if (unverified.isNotEmpty()) {
                     if (isNotEmpty()) appendLine()
-                    if (verified.isNotEmpty() || failed.isNotEmpty()) {
+                    if (verified.isNotEmpty() || failed.isNotEmpty() || remaining.isNotEmpty()) {
                         appendLine("Handoff / awaiting confirmation:")
                     }
                     unverified.forEach { appendLine(formatSingleStepResult(it)) }
@@ -107,10 +120,76 @@ object AgentResponseSynthesizer {
                     val reason = step.errorDetail ?: step.errorCategory?.label ?: "Execution failed"
                     appendLine("• $statusLabel — \"${step.description}\": $reason")
                 }
-            } else if (terminalState == AgentTaskState.FAILED) {
-                appendLine(verification.summary)
+            }
+
+            if (remaining.isNotEmpty()) {
+                if (isNotEmpty()) appendLine()
+                appendLine("Not completed yet:")
+                remaining.forEach { step ->
+                    appendLine("• \"${step.description}\" (${step.status.label})")
+                }
+            }
+
+            if (terminalState != AgentTaskState.COMPLETED && terminalState != AgentTaskState.CANCELLED) {
+                val alreadyIncludesReason = stopReason != null &&
+                    failed.any { it.errorDetail?.contains(stopReason, ignoreCase = true) == true }
+                if (stopReason != null && !alreadyIncludesReason) {
+                    if (isNotEmpty()) appendLine()
+                    appendLine("Reason stopped: $stopReason")
+                } else if (failed.isEmpty() && completed.isEmpty() && isBlank()) {
+                    appendLine(verification.summary)
+                }
+
+                val nextStep = buildNextStepGuidance(terminalState, failed, remaining, stopReason)
+                if (!nextStep.isNullOrBlank()) {
+                    if (isNotEmpty()) appendLine()
+                    appendLine("What you need to do: $nextStep")
+                }
             }
         }.trim().ifBlank { verification.summary }
+    }
+
+    private fun buildNextStepGuidance(
+        terminalState: AgentTaskState,
+        failed: List<AgentPlanStep>,
+        remaining: List<AgentPlanStep>,
+        stopReason: String?
+    ): String? {
+        val combined = buildString {
+            stopReason?.let { append(it).append(' ') }
+            failed.forEach { append(it.errorDetail.orEmpty()).append(' ') }
+        }.lowercase()
+        val hasPermissionBlocker = failed.any { it.verificationStatus == AgentVerificationStatus.WAITING_FOR_PERMISSION }
+        val isBudget = combined.contains("budget") || combined.contains("token") ||
+            combined.contains("maximum ai requests") || combined.contains("maximum execution iterations") ||
+            combined.contains("maximum task duration") || combined.contains("estimated usage cost")
+        val isA11yDisconnected = combined.contains("binder") ||
+            (combined.contains("accessibility") && combined.contains("not connected"))
+        val isShizuku = combined.contains("shizuku")
+
+        return when {
+            isA11yDisconnected ->
+                "Open Android Settings → Accessibility, toggle \"NOVA UI Automation\" off and back on, then resume the task."
+            isShizuku ->
+                "Start and authorize Shizuku in Permissions / Shizuku settings, then resume the task."
+            hasPermissionBlocker ->
+                "Grant the required permission in Permissions or Android Settings, then tap Resume to continue from the blocked step."
+            isBudget ->
+                "Your completed steps are saved. Extend the task budget or start a narrower follow-up to finish the remaining steps."
+            terminalState == AgentTaskState.WAITING_FOR_APPROVAL || remaining.any { it.status == AgentStepStatus.WAITING_FOR_APPROVAL } ->
+                "Review and approve or deny the pending step to continue."
+            terminalState == AgentTaskState.WAITING_FOR_USER_INTERACTION ->
+                "Complete the final action directly in the opened app (NOVA did not claim it was finished automatically)."
+            combined.contains("loop guard") || combined.contains("repeated identical") || combined.contains("consecutive failed") ->
+                "Review the blocker above and adjust the target app, permissions, or request before trying again."
+            combined.contains("duplicate") || combined.contains("same plan") ->
+                "Provide additional context or adjust the goal so NOVA can choose a different approach."
+            terminalState == AgentTaskState.FAILED && failed.any { it.verificationStatus == AgentVerificationStatus.UNSUPPORTED } ->
+                "This action is not supported on this device or Android configuration."
+            terminalState == AgentTaskState.PAUSED && !stopReason.isNullOrBlank() ->
+                "Address the blocker above, then tap Resume to continue without repeating completed steps."
+            else -> null
+        }
     }
 
     internal fun formatSingleStepResult(step: AgentPlanStep): String {
