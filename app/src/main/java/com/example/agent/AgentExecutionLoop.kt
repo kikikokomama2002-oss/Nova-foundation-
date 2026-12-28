@@ -69,8 +69,25 @@ class AgentExecutionLoop(
         val baseElapsedMs = run.budgetUsage.elapsedMs
         var usage = run.budgetUsage
         val reobserveCounts = mutableMapOf<String, Int>()
-        val lastStepErrorSignatures = mutableMapOf<String, String>()
-        var consecutiveFailedSteps = 0
+        val persistedNoProgress = controller.journalRepository?.getNoProgressState(runId)
+        val lastStepErrorSignatures = persistedNoProgress?.lastStepErrorSignatures?.toMutableMap() ?: mutableMapOf()
+        var consecutiveFailedSteps = persistedNoProgress?.consecutiveFailures ?: 0
+        suspend fun persistNoProgress() {
+            controller.journalRepository?.saveNoProgressState(
+                com.example.agent.control.PersistedNoProgressState(
+                    taskId = runId,
+                    consecutiveFailures = consecutiveFailedSteps,
+                    lastStepErrorSignatures = lastStepErrorSignatures.toMap(),
+                    seenPlanSignatures = persistedNoProgress?.seenPlanSignatures.orEmpty(),
+                    signatureCounts = persistedNoProgress?.signatureCounts.orEmpty(),
+                    reservedAiRequests = usage.aiRequestsUsed,
+                    reconciledAiRequests = usage.aiRequestsUsed,
+                    reservedTokens = usage.tokensUsed,
+                    reconciledTokens = usage.tokensUsed,
+                    updatedAtMs = clockFn()
+                )
+            )
+        }
 
         val initialSteps = agentRepository.getSteps(runId).sortedBy { it.orderIndex }
         val initialKinds = initialSteps.map {
@@ -284,6 +301,30 @@ class AgentExecutionLoop(
                     safeEvidence["cp_action_kind"] = cpOutcome.proposal.actionKind.name
 
                     // Controller verification is authoritative: raw tool success can NEVER override UNVERIFIED/UNCERTAIN/FAILED.
+                    if (verification.state == com.example.agent.control.ActionVerificationState.UNCERTAIN) {
+                        val uncertainReason = verification.remainingUserAction
+                            ?: "Outcome for \"${readyStep.description}\" is uncertain after dispatch. Check the target app before retrying; dependent steps were blocked."
+                        agentRepository.upsertStep(
+                            startedStep.copy(
+                                status = AgentStepStatus.UNCERTAIN_AFTER_RESTART,
+                                resultSummary = safeSummary,
+                                resultEvidence = safeEvidence,
+                                errorCategory = AgentErrorCategory.UNEXPECTED_RESULT,
+                                errorDetail = SecretRedactor.redact(uncertainReason),
+                                verificationStatus = AgentVerificationStatus.UNVERIFIABLE,
+                                finishedAt = clockFn()
+                            )
+                        )
+                        consecutiveFailedSteps++
+                        persistNoProgress()
+                        recordEvent(runId, "STEP_UNCERTAIN_DO_NOT_RETRY", "${readyStep.toolId}: outcome uncertain", uncertainReason)
+                        return transitionRun(
+                            run.copy(budgetUsage = usage),
+                            AgentTaskState.WAITING_FOR_USER_INTERACTION,
+                            stopReason = uncertainReason
+                        )
+                    }
+
                     val stepVerification = when (verification.state) {
                         com.example.agent.control.ActionVerificationState.VERIFIED ->
                             classifyStepVerificationStatus(readyStep.toolId, result)
@@ -296,7 +337,7 @@ class AgentExecutionLoop(
                                 AgentVerificationStatus.COMPLETED_UNVERIFIED
                             }
                         com.example.agent.control.ActionVerificationState.UNCERTAIN ->
-                            AgentVerificationStatus.COMPLETED_UNVERIFIED
+                            AgentVerificationStatus.UNVERIFIABLE
                         com.example.agent.control.ActionVerificationState.FAILED ->
                             AgentVerificationStatus.FAILED
                     }
@@ -318,6 +359,7 @@ class AgentExecutionLoop(
                     } else {
                         consecutiveFailedSteps++
                     }
+                    persistNoProgress()
                     recordEvent(runId, "STEP_COMPLETED", "${readyStep.toolId} (${stepVerification.label})", safeSummary)
                 }
 
@@ -341,16 +383,22 @@ class AgentExecutionLoop(
                 }
 
                 else -> {
-                    val classified = AgentErrorClassifier.classifyToolResult(result, attempt = readyStep.retryCount)
+                    val classified = AgentErrorClassifier.classifyToolResult(
+                        result = result,
+                        attempt = readyStep.retryCount,
+                        isFinalCommit = cpOutcome.proposal.isFinalCommit
+                    )
                     val errorSig = "${readyStep.toolId}:${classified.category.name}:${classified.message.trim().lowercase().take(160)}"
                     val repeatedIdenticalFailure = lastStepErrorSignatures[readyStep.stepId] == errorSig
                     lastStepErrorSignatures[readyStep.stepId] = errorSig
                     consecutiveFailedSteps++
+                    persistNoProgress()
 
                     val invalidSchemaOrUnknown = result is ToolExecutionResult.Failed &&
                         result.errorType == com.example.domain.model.ToolErrorType.INVALID_ARGUMENTS ||
                         result is ToolExecutionResult.Denied
-                    val uncertainCommit = dispatch?.dispatchState == com.example.agent.control.ActionDispatchState.UNCERTAIN &&
+                    val uncertainCommit = (dispatch?.dispatchState == com.example.agent.control.ActionDispatchState.UNCERTAIN ||
+                        verification.state == com.example.agent.control.ActionVerificationState.UNCERTAIN) &&
                         cpOutcome.proposal.isFinalCommit
                     val loopBlocked = outcomeEval?.loopRiskDetected == true ||
                         outcomeEval?.decision == com.example.domain.model.StepEvaluationDecision.STOP_UNSUPPORTED ||

@@ -199,7 +199,13 @@ class NovaAppContainer(context: Context) {
         healthMonitor = toolHealthMonitor
     )
 
-    val toolCompositionEngine = ToolCompositionEngine(toolExecutionEngine)
+    val dispatchMutex: kotlinx.coroutines.sync.Mutex = kotlinx.coroutines.sync.Mutex()
+    val executionJournalRepository: com.example.agent.control.ExecutionJournalRepository =
+        com.example.agent.control.RoomExecutionJournalRepository(
+            claimDao = database.executionClaimDao(),
+            grantDao = database.approvalGrantDao(),
+            noProgressDao = database.executionNoProgressDao()
+        )
     val commandPlanner: CommandPlanner = CommandPlanner(toolExecutionEngine, appResolver)
     val toolCatalogueRepository: ToolCatalogueRepository = toolExecutionEngine
     val toolExecutorRegistry: ToolExecutorRegistry = toolExecutionEngine
@@ -274,8 +280,28 @@ class NovaAppContainer(context: Context) {
         healthMonitor = toolHealthMonitor,
         notificationCoordinator = notificationCoordinator,
         observationProvider = controlPlaneObservationProvider,
-        capabilityNegotiator = runtimeCapabilityNegotiator
+        capabilityNegotiator = runtimeCapabilityNegotiator,
+        dispatchMutex = dispatchMutex,
+        journalRepository = executionJournalRepository
     )
+
+    val executionDispatchGateway: com.example.agent.control.ExecutionDispatchGateway =
+        com.example.agent.control.ExecutionDispatchGateway(
+            toolExecutionEngine = toolExecutionEngine,
+            controller = agentOrchestrator.controlPlaneController
+                ?: com.example.agent.control.AgentExecutionController(
+                    observationProvider = controlPlaneObservationProvider,
+                    motor = com.example.agent.control.NovaToolEngineMotor(toolExecutionEngine),
+                    capabilityNegotiator = runtimeCapabilityNegotiator,
+                    executionMutex = dispatchMutex,
+                    journalRepository = executionJournalRepository
+                ),
+            journalRepository = executionJournalRepository,
+            dispatchMutex = dispatchMutex,
+            uiAutomationBridge = accessibilityUiAutomationBridge
+        )
+
+    val toolCompositionEngine = ToolCompositionEngine(toolExecutionEngine, executionDispatchGateway)
 
     val scheduledTaskRepository: ScheduledTaskRepository = RoomScheduledTaskRepository(
         taskDao = database.scheduledTaskDao(),
@@ -346,6 +372,18 @@ class NovaAppContainer(context: Context) {
 
     private fun initializeAndRecover() {
         initScope.launch {
+            val reconciledClaims = executionDispatchGateway.reconcileOnStartup()
+            if (reconciledClaims > 0) {
+                activityRepository.log(
+                    ActivityLog(
+                        id = UUID.randomUUID().toString(),
+                        action = "Execution Claims Reconciled",
+                        description = "Marked $reconciledClaims interrupted in-flight action(s) as UNCERTAIN (no automatic retry) after restart.",
+                        status = ActivityStatus.INFO,
+                        timestamp = System.currentTimeMillis()
+                    )
+                )
+            }
             agentOrchestrator.recoverInterruptedRuns()
             scheduledTaskRecoveryManager.reconcileOnStartup("APP_START")
             val recoveredCount = taskRepository.recoverInterruptedTasks()

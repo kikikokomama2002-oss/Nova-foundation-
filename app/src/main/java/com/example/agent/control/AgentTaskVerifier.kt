@@ -276,12 +276,18 @@ object AgentTaskVerifier {
 
         // 5. Verified final commit evidence
         if (proposal.toolId == "cross_app_workflow") {
-            val stageVerified = stageCode in setOf("CONTENT_SAVED", "MESSAGE_SENT", "CALL_INITIATED", "FINAL_VERIFIED") && verifiedFlag == "true"
+            val hasTransitionEvidence = uiTransitionObserved ||
+                (out["ui_transitions_count"]?.toIntOrNull() ?: 0) > 0 ||
+                !out["persistence_evidence"].isNullOrBlank() ||
+                messageSent == "true"
+            val stageVerified = stageCode in setOf("CONTENT_SAVED", "MESSAGE_SENT", "CALL_INITIATED", "FINAL_VERIFIED") &&
+                verifiedFlag == "true" &&
+                (!proposal.isFinalCommit || hasTransitionEvidence)
             evidence.add(
                 VerificationEvidence(
                     source = "CrossAppEngine",
                     key = "workflow_stage_code",
-                    observedValue = "$stageCode (verified=$verifiedFlag)",
+                    observedValue = "$stageCode (verified=$verifiedFlag, transitionEvidence=$hasTransitionEvidence)",
                     satisfiesExpectation = stageVerified,
                     observationId = postId,
                     timestampMs = nowMs
@@ -331,21 +337,32 @@ object AgentTaskVerifier {
         val explicitVerified = verifiedFlag == "true"
         val explicitUnverified = verifiedFlag == "false" || requiresUser
         val handoffTool = proposal.toolId in INTENT_HANDOFF_TOOLS
+        val isReadOnlyAction = proposal.actionKind in setOf(
+            ActionKind.SYSTEM_READ,
+            ActionKind.FILE_READ,
+            ActionKind.OBSERVE
+        )
+        val hasObservedPostcondition = postObservation != null && uiTransitionObserved &&
+            (!proposal.expectedTextAfter.isNullOrBlank() ||
+                !proposal.expectedPackageAfter.isNullOrBlank() ||
+                proposal.expectedDialogDismissed)
 
         val finalState = when {
-            explicitVerified && (!proposal.isFinalCommit || !handoffTool || uiTransitionObserved || out["ui_transitions_count"] != null) ->
-                ActionVerificationState.VERIFIED
             explicitUnverified -> ActionVerificationState.UNVERIFIED
-            proposal.isFinalCommit && postObservation != null && uiTransitionObserved &&
-                (!proposal.expectedTextAfter.isNullOrBlank() || !proposal.expectedPackageAfter.isNullOrBlank() || proposal.expectedDialogDismissed) ->
+            proposal.isFinalCommit -> when {
+                hasObservedPostcondition -> ActionVerificationState.VERIFIED
+                explicitVerified && (uiTransitionObserved || (out["ui_transitions_count"]?.toIntOrNull() ?: 0) > 0 || !out["persistence_evidence"].isNullOrBlank()) ->
+                    ActionVerificationState.VERIFIED
+                else -> ActionVerificationState.UNVERIFIED
+            }
+            explicitVerified && (!handoffTool || uiTransitionObserved || out["ui_transitions_count"] != null) ->
                 ActionVerificationState.VERIFIED
-            proposal.isFinalCommit && handoffTool -> ActionVerificationState.UNVERIFIED
             dispatch.dispatchState == ActionDispatchState.PARTIAL -> ActionVerificationState.UNVERIFIED
             uiTransitionObserved && (!proposal.expectedTextAfter.isNullOrBlank() || !proposal.expectedPackageAfter.isNullOrBlank()) ->
                 ActionVerificationState.VERIFIED
             uiTransitionObserved -> ActionVerificationState.EXPECTED_CHANGE_OBSERVED
             handoffTool -> ActionVerificationState.UNVERIFIED
-            verifiedFlag == null && out.isNotEmpty() -> ActionVerificationState.VERIFIED
+            verifiedFlag == null && isReadOnlyAction && out.isNotEmpty() -> ActionVerificationState.VERIFIED
             else -> ActionVerificationState.UNVERIFIED
         }
 

@@ -394,6 +394,17 @@ class WhatsAppSendWorkflow(
             )
         }
 
+        // Capture pre-send baseline so pre-existing identical messages can never satisfy novelty verification.
+        val preSendMatchingNodes = snapshot.allNodes.filter { node ->
+            node.isVisible &&
+                !node.isEffectivelyEditable &&
+                node.text?.trim()?.let { txt -> txt == cleanBody || txt.contains(cleanBody) } == true
+        }
+        val preSendMatchingCount = preSendMatchingNodes.size
+        val preSendSignatures = preSendMatchingNodes.map { node ->
+            "${node.nodeId}|${node.bounds.left},${node.bounds.top},${node.bounds.right},${node.bounds.bottom}|${node.text?.trim().orEmpty()}"
+        }.toSet()
+
         val tapped = uiDriver.performClick(sendNode.nodeId)
         transitions.add(
             UiStateTransitionRecord(
@@ -428,35 +439,46 @@ class WhatsAppSendWorkflow(
             )
         }
 
-        // Step 10: Capture fresh post-send evidence (sent bubble present AND composer cleared).
+        // Step 10: Capture fresh post-send evidence (NEW sent bubble beyond baseline AND composer cleared AND same recipient).
         var postSnap: UiScreenSnapshot? = null
+        var newBubbleObserved = false
         var bubbleVisible = false
         var composerCleared = false
+        var recipientStillMatches = true
         for (attempt in 1..pollAttempts.coerceAtLeast(1)) {
             delayFn(pollIntervalMs)
             if (!uiDriver.isConnected) break
             val snap = uiDriver.captureScreen() ?: continue
             postSnap = snap
+            recipientStillMatches = matchesRecipientHeader(snap, recipientDisplayName, recipientAddress)
             val postComposer = findMessageComposer(snap)
             composerCleared = postComposer == null ||
                 postComposer.text.isNullOrBlank() ||
                 (!postComposer.hintText.isNullOrBlank() && postComposer.text == postComposer.hintText)
-            bubbleVisible = snap.allNodes.any { node ->
+            val postMatchingNodes = snap.allNodes.filter { node ->
                 node.isVisible &&
                     !node.isEffectivelyEditable &&
                     node.text?.trim()?.let { txt -> txt == cleanBody || txt.contains(cleanBody) } == true
             }
-            if (bubbleVisible && composerCleared) break
+            bubbleVisible = postMatchingNodes.isNotEmpty()
+            val postSignatures = postMatchingNodes.map { node ->
+                "${node.nodeId}|${node.bounds.left},${node.bounds.top},${node.bounds.right},${node.bounds.bottom}|${node.text?.trim().orEmpty()}"
+            }.toSet()
+            // Must strictly exceed pre-send baseline count (guards against identical pre-existing bubble).
+            // If list scrolled and count stayed equal, a single brand-new node signature is ambiguous -> stay UNCERTAIN.
+            newBubbleObserved = postMatchingNodes.size > preSendMatchingCount ||
+                (preSendMatchingCount == 0 && postSignatures.isNotEmpty())
+            if (newBubbleObserved && composerCleared && recipientStillMatches) break
         }
 
-        return if (bubbleVisible && composerCleared) {
+        return if (newBubbleObserved && composerCleared && recipientStillMatches) {
             transitions.add(
                 UiStateTransitionRecord(
                     stepId = "wa_verify_sent",
                     state = UiAutomationRunState.COMPLETED,
-                    actionLabel = "VerifySentBubbleAndClearedComposer",
+                    actionLabel = "VerifyNewSentBubbleAndClearedComposer",
                     screenPackage = postSnap?.packageName,
-                    outcome = "verified"
+                    outcome = "verified_local_bubble_added(pre=$preSendMatchingCount)"
                 )
             )
             buildResult(
@@ -464,7 +486,7 @@ class WhatsAppSendWorkflow(
                 stage = WorkflowStage.MESSAGE_SENT,
                 state = WhatsAppSendState.SEND_VERIFIED,
                 executionMethod = ExecutionMethod.ACCESSIBILITY_SERVICE,
-                detail = "WhatsApp Send Executed & Verified (${uiDriver.driverLabel})",
+                detail = "WhatsApp Send Dispatched & Local Bubble Observed (${uiDriver.driverLabel})",
                 appName = effectiveAppName,
                 pkg = postSnap?.packageName ?: snapshot.packageName,
                 comp = postSnap?.activityName ?: snapshot.activityName,
@@ -473,7 +495,7 @@ class WhatsAppSendWorkflow(
                 reason = ManualInterventionReason.NONE,
                 remaining = null,
                 verified = true,
-                summary = "Sent WhatsApp message and verified sent bubble with cleared composer.",
+                summary = "Sent WhatsApp message: a new matching message bubble appeared beyond the pre-send baseline and the composer cleared (recipient delivery ticks are not verified).",
                 messageSent = "true",
                 errorDetail = null,
                 doNotRetry = false,
@@ -485,9 +507,9 @@ class WhatsAppSendWorkflow(
                 UiStateTransitionRecord(
                     stepId = "wa_verify_sent",
                     state = UiAutomationRunState.PAUSED_FOR_USER,
-                    actionLabel = "VerifySentBubbleAndClearedComposer",
+                    actionLabel = "VerifyNewSentBubbleAndClearedComposer",
                     screenPackage = postSnap?.packageName,
-                    outcome = "uncertain(bubble=$bubbleVisible,cleared=$composerCleared)"
+                    outcome = "uncertain(newBubble=$newBubbleObserved,bubble=$bubbleVisible,pre=$preSendMatchingCount,cleared=$composerCleared,headerOk=$recipientStillMatches)"
                 )
             )
             buildResult(
@@ -502,11 +524,11 @@ class WhatsAppSendWorkflow(
                 chooserBypassed = chooserBypassed,
                 manualRequired = true,
                 reason = ManualInterventionReason.UI_AUTOMATION_STOPPED,
-                remaining = "Open WhatsApp and verify whether the message was delivered before retrying.",
+                remaining = "Open WhatsApp and verify whether a new message appeared before retrying.",
                 verified = false,
-                summary = "Send was tapped once, but delivery could not be verified (bubbleVisible=$bubbleVisible, composerCleared=$composerCleared). No automatic retry was performed.",
+                summary = "Send was tapped once, but a new sent message could not be confirmed beyond the pre-send baseline (newBubble=$newBubbleObserved, preExisting=$preSendMatchingCount, composerCleared=$composerCleared, headerMatches=$recipientStillMatches). No automatic retry was performed.",
                 messageSent = "uncertain",
-                errorDetail = "Post-send verification did not confirm both sent bubble and cleared composer.",
+                errorDetail = "Post-send verification did not confirm a new sent bubble relative to pre-send baseline, cleared composer, and matching recipient header.",
                 doNotRetry = true,
                 bodyPreview = cleanBody,
                 transitions = transitions

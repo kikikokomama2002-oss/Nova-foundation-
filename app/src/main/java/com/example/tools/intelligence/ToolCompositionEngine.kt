@@ -15,7 +15,8 @@ import com.example.tools.ToolExecutionEngine
  * interprets each outcome, and stops immediately on permission/confirmation/policy/fatal errors.
  */
 class ToolCompositionEngine(
-    private val toolExecutionEngine: ToolExecutionEngine
+    private val toolExecutionEngine: ToolExecutionEngine,
+    private val dispatchGateway: com.example.agent.control.ExecutionDispatchGateway? = null
 ) {
 
     suspend fun executeChain(
@@ -39,15 +40,23 @@ class ToolCompositionEngine(
 
         steps.forEachIndexed { index, step ->
             val resolvedArgs = resolvePlaceholders(step.arguments, prevResult)
-            val result = toolExecutionEngine.execute(
-                ToolExecutionRequest(
-                    toolId = step.toolId,
-                    parameters = resolvedArgs,
-                    requestedByConversationId = baseContext.conversationId,
-                    userConfirmed = userConfirmed,
-                    context = baseContext.copy(stepIndex = index, userConfirmed = userConfirmed)
-                )
+            val request = ToolExecutionRequest(
+                toolId = step.toolId,
+                parameters = resolvedArgs,
+                requestedByConversationId = baseContext.conversationId,
+                userConfirmed = userConfirmed,
+                context = baseContext.copy(stepIndex = index, userConfirmed = userConfirmed)
             )
+            val result = if (dispatchGateway != null) {
+                dispatchGateway.dispatchToolAction(
+                    request = request,
+                    sourceTag = com.example.agent.control.ExecutionDispatchGateway.SOURCE_TOOL_COMPOSITION,
+                    stepId = "comp_${index}_${step.toolId}",
+                    objective = "Composed tool step ${step.toolId}"
+                )
+            } else {
+                toolExecutionEngine.execute(request)
+            }
             val interpreted = ToolResultInterpreter.interpret(step.toolId, result)
             stepResults += ToolCompositionStepResult(
                 stepIndex = index,

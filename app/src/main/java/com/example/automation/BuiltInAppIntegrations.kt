@@ -749,17 +749,31 @@ class NotesIntegrationAdapter(
             !postSave.activityName.isNullOrBlank() &&
             !preSave.activityName.equals(postSave.activityName, ignoreCase = true)
         val markerVisible = uniqueMarker.isNotBlank() && postSave.containsText(uniqueMarker)
-        val explicitSavedIndicator = postSave.containsText("note saved") || postSave.containsText("saved")
+        val visibleTexts = postSave.allNodes
+            .filter { it.isVisible }
+            .flatMap { listOfNotNull(it.text?.trim(), it.contentDescription?.trim()) }
+            .filter { it.isNotBlank() }
+        val negativeIndicatorFound = visibleTexts.firstOrNull { txt ->
+            val lower = txt.lowercase()
+            NEGATIVE_PERSISTENCE_TOKENS.any { token -> lower.contains(token) }
+        }
+        val explicitSavedIndicator = visibleTexts.any { txt ->
+            val lower = txt.lowercase()
+            NEGATIVE_PERSISTENCE_TOKENS.none { token -> lower.contains(token) } &&
+                POSITIVE_SAVED_REGEX.containsMatchIn(lower)
+        }
 
         return when {
+            negativeIndicatorFound != null ->
+                PersistenceCheck(false, "Negative save status observed on screen (\"${negativeIndicatorFound.take(60)}\"); note is not confirmed saved.")
+            saveStillVisible ->
+                PersistenceCheck(false, "Save control is still visible on screen after click; note may not be saved.")
             !saveStillVisible && markerVisible && activityChanged ->
                 PersistenceCheck(true, "Editor exited (${postSave.activityName}), Save control cleared, and note \"$uniqueMarker\" is visible.")
             !saveStillVisible && markerVisible ->
                 PersistenceCheck(true, "Save control cleared and note \"$uniqueMarker\" persisted on screen.")
             !saveStillVisible && explicitSavedIndicator ->
                 PersistenceCheck(true, "Save control cleared and explicit saved confirmation observed.")
-            saveStillVisible ->
-                PersistenceCheck(false, "Save control is still visible on screen after click; note may not be saved.")
             else ->
                 PersistenceCheck(false, "Save control cleared, but note marker \"$uniqueMarker\" was not observed on post-save screen.")
         }
@@ -767,6 +781,8 @@ class NotesIntegrationAdapter(
 
     companion object {
         private val NEGATIVE_SAVE_TOKENS = listOf("discard", "cancel", "delete", "trash", "remove", "unsaved", "don't save", "do not save")
+        private val NEGATIVE_PERSISTENCE_TOKENS = listOf("unsaved", "not saved", "save failed", "failed to save", "could not save", "couldn't save", "don't save", "do not save")
+        private val POSITIVE_SAVED_REGEX = Regex("""\b(note\s+saved|changes\s+saved|saved)\b""", RegexOption.IGNORE_CASE)
     }
 }
 

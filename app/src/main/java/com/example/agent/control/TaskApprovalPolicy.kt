@@ -27,8 +27,9 @@ data class TaskApprovalPolicy(
     val requiresFreshConsentKinds: Set<ActionKind> = ALWAYS_FRESH_CONSENT_KINDS,
     val invalidateOnScopeExpansion: Boolean = true,
     val createdAtMs: Long = System.currentTimeMillis(),
-    val expiresAtMs: Long? = null,
-    val cancelled: Boolean = false
+    val expiresAtMs: Long? = createdAtMs + DEFAULT_TTL_MS,
+    val cancelled: Boolean = false,
+    val explicitUserConsent: Boolean = false
 ) {
     private val normalizedApprovedObjective: String = approvedObjective.trim().lowercase()
 
@@ -98,7 +99,9 @@ data class TaskApprovalPolicy(
         }
 
         // Sensitive, destructive, irreversible, or final-commit actions always need fresh exact consent.
+        // Auto-created policies (explicitUserConsent == false) never satisfy final commits either.
         val sensitiveKind = proposal.actionKind in requiresFreshConsentKinds ||
+            proposal.actionKind.isFinalCommit ||
             (proposal.actionKind.isFinalCommit && proposal.actionKind.isPotentiallyIrreversible)
         val highRisk = proposal.riskLevel == ToolRiskLevel.HIGH || proposal.riskLevel == ToolRiskLevel.CRITICAL
         if (sensitiveKind || highRisk) {
@@ -147,11 +150,14 @@ data class TaskApprovalPolicy(
             ActionKind.SYSTEM_MUTATION
         )
 
+        const val DEFAULT_TTL_MS: Long = 15 * 60_000L
+
         fun defaultForTask(
             taskId: String,
             objective: String,
             planVersion: Int,
-            nowMs: Long = System.currentTimeMillis()
+            nowMs: Long = System.currentTimeMillis(),
+            ttlMs: Long = DEFAULT_TTL_MS
         ): TaskApprovalPolicy = TaskApprovalPolicy(
             taskId = taskId,
             approvedObjective = objective,
@@ -160,7 +166,9 @@ data class TaskApprovalPolicy(
             allowedMaxRiskLevel = ToolRiskLevel.MODERATE,
             requiresFreshConsentKinds = ALWAYS_FRESH_CONSENT_KINDS,
             invalidateOnScopeExpansion = true,
-            createdAtMs = nowMs
+            createdAtMs = nowMs,
+            expiresAtMs = nowMs + ttlMs.coerceAtLeast(1_000L),
+            explicitUserConsent = false
         )
     }
 }

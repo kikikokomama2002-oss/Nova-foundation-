@@ -82,7 +82,8 @@ class SettingsViewModel(
     private val optimizationManager: OptimizationManager? = null,
     private val safGrantRepository: SafGrantRepository? = null,
     private val customProviderRepository: com.example.domain.repository.CustomProviderRepository? = null,
-    private val uiAutomationBridge: AccessibilityUiAutomationBridge? = null
+    private val uiAutomationBridge: AccessibilityUiAutomationBridge? = null,
+    private val dispatchGateway: com.example.agent.control.ExecutionDispatchGateway? = null
 ) : ViewModel() {
 
     private val feedbackFlow = MutableStateFlow<String?>(null)
@@ -173,14 +174,18 @@ class SettingsViewModel(
     }
 
     fun runAccessibilitySelfTest() {
-        val bridge = uiAutomationBridge ?: return
+        val gateway = dispatchGateway
+        if (gateway == null) {
+            feedbackFlow.value = "ExecutionDispatchGateway unavailable; diagnostic self-test is disabled."
+            return
+        }
         if (accessibilitySelfTestRunningFlow.value) return
         selfTestJob?.cancel()
         accessibilitySelfTestRunningFlow.value = true
         accessibilitySelfTestReportFlow.value = null
         selfTestJob = viewModelScope.launch {
             try {
-                val report = bridge.runSettingsBatterySelfTest(
+                val report = gateway.runAccessibilitySelfTest(
                     isCancelled = { selfTestJob?.isActive == false }
                 )
                 accessibilitySelfTestReportFlow.value = report

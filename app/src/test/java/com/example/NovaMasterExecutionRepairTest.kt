@@ -354,7 +354,7 @@ class NovaMasterExecutionRepairTest {
         val toolCalls = AtomicInteger(0)
         val handler = simpleHandler("ui_automation", ToolRiskLevel.MODERATE) {
             toolCalls.incrementAndGet()
-            ToolResult("ui_automation", true, "Tapped", mapOf("verified" to "true"))
+            ToolResult("ui_automation", true, "Tapped", mapOf("verified" to "true", "ui_transitions_count" to "1"))
         }
         val engine = buildEngine(listOf(handler))
         val repo = FakeAgentRepository()

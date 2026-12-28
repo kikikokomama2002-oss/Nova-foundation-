@@ -47,6 +47,7 @@ object AgentStateManager {
         AgentTaskState.WAITING_FOR_APPROVAL to setOf(
             AgentTaskState.RUNNING,
             AgentTaskState.PAUSED,
+            AgentTaskState.WAITING_FOR_USER_INTERACTION,
             AgentTaskState.REPLANNING,
             AgentTaskState.PARTIALLY_COMPLETED,
             AgentTaskState.VERIFYING,
@@ -55,6 +56,7 @@ object AgentStateManager {
         ),
         AgentTaskState.RUNNING to setOf(
             AgentTaskState.WAITING_FOR_APPROVAL,
+            AgentTaskState.WAITING_FOR_USER_INTERACTION,
             AgentTaskState.RETRYING,
             AgentTaskState.REPLANNING,
             AgentTaskState.VERIFYING,

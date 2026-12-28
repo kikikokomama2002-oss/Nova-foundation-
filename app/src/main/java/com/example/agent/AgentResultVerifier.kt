@@ -14,9 +14,20 @@ import com.example.domain.model.AgentVerificationStatus
  */
 object AgentResultVerifier {
 
+    enum class CriterionEvaluation {
+        SATISFIED,
+        FAILED,
+        UNVERIFIABLE
+    }
+
+    fun interface CriterionEvaluator {
+        fun evaluate(criterion: String, steps: List<AgentPlanStep>): CriterionEvaluation
+    }
+
     fun verify(
         run: AgentRun,
-        steps: List<AgentPlanStep>
+        steps: List<AgentPlanStep>,
+        criterionEvaluators: Map<String, CriterionEvaluator> = emptyMap()
     ): AgentVerificationReport {
         if (steps.isEmpty()) {
             return AgentVerificationReport(
@@ -47,24 +58,48 @@ object AgentResultVerifier {
                 AgentStepStatus.UNCERTAIN_AFTER_RESTART
             )
         }
+        val uncertainSteps = steps.filter {
+            it.status == AgentStepStatus.UNCERTAIN_AFTER_RESTART ||
+                it.resultEvidence["cp_verification_state"]?.equals("UNCERTAIN", ignoreCase = true) == true
+        }
 
         val allCompleted = completed.size == steps.size
         val hasFailuresOrRemaining = failed.isNotEmpty() || remaining.isNotEmpty()
 
-        val criteriaMap = run.completionCriteria.associateWith { criterion ->
+        val verifiedCompleted = completedWithEvidence.filter { step ->
+            val cpVer = step.resultEvidence["cp_verification_state"]?.uppercase()
+            step.verificationStatus != AgentVerificationStatus.COMPLETED_UNVERIFIED &&
+                step.verificationStatus != AgentVerificationStatus.UNVERIFIED &&
+                step.verificationStatus != AgentVerificationStatus.UNVERIFIABLE &&
+                step.verificationStatus != AgentVerificationStatus.WAITING_FOR_USER_INTERACTION &&
+                step.verificationStatus != AgentVerificationStatus.FAILED &&
+                (cpVer == null || cpVer == "VERIFIED")
+        }
+
+        val typedCriteriaResults: Map<String, CriterionEvaluation> = run.completionCriteria.associateWith { criterion ->
+            val evaluator = criterionEvaluators[criterion]
             when {
-                allCompleted && unverifiedCompleted.isEmpty() -> true
-                completedWithEvidence.isEmpty() -> false
+                evaluator != null -> evaluator.evaluate(criterion, steps)
+                completedWithEvidence.isEmpty() -> CriterionEvaluation.FAILED
+                uncertainSteps.isNotEmpty() -> CriterionEvaluation.UNVERIFIABLE
+                criterionEvaluators.isNotEmpty() -> CriterionEvaluation.UNVERIFIABLE
+                allCompleted && unverifiedCompleted.isEmpty() && verifiedCompleted.size == completed.size ->
+                    CriterionEvaluation.SATISFIED
+                allCompleted && unverifiedCompleted.isEmpty() -> CriterionEvaluation.UNVERIFIABLE
                 else -> {
                     val tokens = AgentContextManager.extractKeywords(criterion)
-                    completedWithEvidence.any { step ->
+                    val matchedVerified = verifiedCompleted.any { step ->
                         val stepText = "${step.toolId} ${step.description} ${step.resultSummary.orEmpty()}"
                         val stepTokens = AgentContextManager.extractKeywords(stepText)
                         tokens.isNotEmpty() && tokens.intersect(stepTokens).isNotEmpty()
                     }
+                    if (matchedVerified) CriterionEvaluation.SATISFIED else CriterionEvaluation.UNVERIFIABLE
                 }
             }
         }
+        val criteriaMap = typedCriteriaResults.mapValues { it.value == CriterionEvaluation.SATISFIED }
+        val hasFailedCriterion = typedCriteriaResults.values.any { it == CriterionEvaluation.FAILED }
+        val hasUnverifiableCriterion = typedCriteriaResults.values.any { it == CriterionEvaluation.UNVERIFIABLE }
 
         val waitingForUserSteps = completedWithEvidence.filter {
             it.verificationStatus == AgentVerificationStatus.WAITING_FOR_USER_INTERACTION
@@ -84,11 +119,14 @@ object AgentResultVerifier {
         }
 
         val status = when {
+            uncertainSteps.isNotEmpty() && failed.isEmpty() -> AgentVerificationStatus.UNVERIFIABLE
             unverifiedCompleted.isNotEmpty() && !hasFailuresOrRemaining -> AgentVerificationStatus.UNVERIFIABLE
             allCompleted && waitingForUserSteps.isNotEmpty() ->
                 AgentVerificationStatus.WAITING_FOR_USER_INTERACTION
             allCompleted && completedUnverifiedByStep.isNotEmpty() ->
                 AgentVerificationStatus.COMPLETED_UNVERIFIED
+            allCompleted && hasFailedCriterion -> AgentVerificationStatus.FAILED
+            allCompleted && hasUnverifiableCriterion -> AgentVerificationStatus.UNVERIFIABLE
             allCompleted && criteriaMap.values.all { it } ->
                 AgentVerificationStatus.VERIFIED_SUCCESS
             completedWithEvidence.isNotEmpty() && hasFailuresOrRemaining -> AgentVerificationStatus.PARTIAL

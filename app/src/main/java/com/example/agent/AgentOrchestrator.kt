@@ -271,13 +271,57 @@ class AgentOrchestrator(
         if (run.state.isTerminal) return run
         val steps = agentRepository.getSteps(runId)
         val step = steps.find { it.stepId == stepId } ?: return run
+
+        // Uncertain final commits must be reconciled, never blindly redispatched.
+        val uncertainClaims = controlPlaneController?.reconcileTaskOnResume(runId).orEmpty()
+            .filter { it.stepId == stepId && it.isFinalCommit }
+        if (step.status == AgentStepStatus.UNCERTAIN_AFTER_RESTART || uncertainClaims.isNotEmpty()) {
+            val reason = "Prior attempt for \"${step.description}\" has an uncertain outcome. Check the target app before trying again; NOVA refused blind redispatch."
+            logEvent(runId, "UNCERTAIN_RECONCILIATION_REQUIRED", reason, step.toolId)
+            val paused = run.copy(
+                state = AgentTaskState.WAITING_FOR_USER_INTERACTION,
+                stopReason = reason,
+                updatedAt = System.currentTimeMillis()
+            )
+            agentRepository.upsertRun(paused)
+            return paused
+        }
+
+        // Strict atomic guard: double-approve or approving non-waiting steps is a safe idempotent no-op.
+        if (step.status != AgentStepStatus.WAITING_FOR_APPROVAL) {
+            return run
+        }
+
         val fingerprint = toolExecutionEngineRef?.canonicalApprovalFingerprint(step.toolId, step.arguments)
             ?: ToolExecutionEngine.approvalFingerprint(step.toolId, step.arguments)
+        val actionKind = com.example.agent.control.ControlPlaneProposal.inferActionKind(step.toolId, step.arguments)
+        val targetIdentity = step.arguments["target_app"]
+            ?: step.arguments["target_package"]
+            ?: step.arguments["contact"]
+            ?: step.arguments["target"]
+            ?: step.toolId
+        val grant = controlPlaneController?.journalRepository?.recordApprovalGrant(
+            taskId = runId,
+            stepId = stepId,
+            scope = "STEP_EXPLICIT_APPROVAL",
+            canonicalFingerprint = fingerprint,
+            resolvedArgsSummary = step.arguments.entries.sortedBy { it.key }
+                .joinToString(", ") { "${it.key}=${SecretRedactor.redact(it.value).take(60)}" },
+            targetIdentity = targetIdentity,
+            actionKind = actionKind,
+            planVersion = step.planVersion,
+            userVisibleSummary = step.description,
+            explicitUserConsent = true
+        )
+        val extraEvidence = buildMap {
+            put(AgentExecutionLoop.APPROVED_FINGERPRINT_KEY, fingerprint)
+            grant?.let { put("_approval_grant_id", it.grantId) }
+        }
         agentRepository.upsertStep(
             step.copy(
                 approvalStatus = AgentApprovalStatus.APPROVED,
                 status = AgentStepStatus.PENDING,
-                resultEvidence = step.resultEvidence + (AgentExecutionLoop.APPROVED_FINGERPRINT_KEY to fingerprint),
+                resultEvidence = step.resultEvidence + extraEvidence,
                 errorDetail = null
             )
         )
@@ -334,6 +378,22 @@ class AgentOrchestrator(
         if (run.state.isTerminal) return run
         pauseFlags[runId] = false
         cancelFlags[runId] = false
+
+        // Reconcile any interrupted/uncertain durable claims before dispatching any new step.
+        val uncertainClaims = controlPlaneController?.reconcileTaskOnResume(runId).orEmpty()
+            .filter { it.isFinalCommit }
+        if (uncertainClaims.isNotEmpty()) {
+            val reason = "Cannot resume automatically: ${uncertainClaims.size} prior final-commit step(s) have an uncertain outcome. Verify in the target app first."
+            logEvent(runId, "RESUME_BLOCKED_UNCERTAIN", reason)
+            val paused = run.copy(
+                state = AgentTaskState.WAITING_FOR_USER_INTERACTION,
+                stopReason = reason,
+                updatedAt = System.currentTimeMillis()
+            )
+            agentRepository.upsertRun(paused)
+            return paused
+        }
+
         // Reset only permission-blocked steps so a newly granted permission allows resuming
         // without replaying already completed steps.
         val currentSteps = agentRepository.getSteps(runId)
@@ -383,11 +443,14 @@ class AgentOrchestrator(
         logEvent(runId, "CLARIFICATION_PROVIDED", cleanReply)
         logActivity("Agent Clarified", "Received clarification for run $runId", runId, false, null)
 
+        // Clarification changes task scope; revoke prior approval grants & policy before replanning.
+        controlPlaneController?.revokeTaskApprovals(runId)
         val clarifiedRun = run.copy(
             goal = combinedGoal,
             state = AgentTaskState.PLANNING,
             clarificationQuestion = null,
             stopReason = null,
+            budgetUsage = run.budgetUsage.copy(aiRequestsUsed = run.budgetUsage.aiRequestsUsed + 1),
             updatedAt = System.currentTimeMillis()
         )
         agentRepository.upsertRun(clarifiedRun)
@@ -812,7 +875,9 @@ class AgentOrchestrator(
             healthMonitor: com.example.tools.intelligence.ToolCapabilityHealthMonitor? = null,
             notificationCoordinator: com.example.scheduler.NotificationCoordinator? = null,
             observationProvider: com.example.agent.control.ObservationProvider? = null,
-            capabilityNegotiator: com.example.agent.control.CapabilityNegotiator? = null
+            capabilityNegotiator: com.example.agent.control.CapabilityNegotiator? = null,
+            dispatchMutex: kotlinx.coroutines.sync.Mutex = kotlinx.coroutines.sync.Mutex(),
+            journalRepository: com.example.agent.control.ExecutionJournalRepository? = null
         ): AgentOrchestrator {
             val planner = AgentPlanner(providerFactory, toolExecutionEngine, commandPlanner)
             val validator = AgentPlanValidator(toolExecutionEngine)
@@ -836,7 +901,9 @@ class AgentOrchestrator(
                         )
                     )
                 },
-                hasLiveObservationProvider = (observationProvider != null)
+                hasLiveObservationProvider = (observationProvider != null),
+                executionMutex = dispatchMutex,
+                journalRepository = journalRepository
             )
             val loop = AgentExecutionLoop(
                 agentRepository = agentRepository,

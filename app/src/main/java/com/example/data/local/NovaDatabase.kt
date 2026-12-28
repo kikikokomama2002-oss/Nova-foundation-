@@ -27,10 +27,13 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ImprovementCandidateEntity::class,
         ReliabilitySnapshotEntity::class,
         CustomProviderEntity::class,
-        CustomModelEntity::class
+        CustomModelEntity::class,
+        ExecutionClaimEntity::class,
+        ApprovalGrantEntity::class,
+        ExecutionNoProgressEntity::class
     ],
-    version = 10,
-    exportSchema = false
+    version = 11,
+    exportSchema = true
 )
 abstract class NovaDatabase : RoomDatabase() {
     abstract fun conversationDao(): ConversationDao
@@ -51,6 +54,9 @@ abstract class NovaDatabase : RoomDatabase() {
     abstract fun reliabilitySnapshotDao(): ReliabilitySnapshotDao
     abstract fun customProviderDao(): CustomProviderDao
     abstract fun customModelDao(): CustomModelDao
+    abstract fun executionClaimDao(): ExecutionClaimDao
+    abstract fun approvalGrantDao(): ApprovalGrantDao
+    abstract fun executionNoProgressDao(): ExecutionNoProgressDao
 
     companion object {
         const val DB_NAME = "nova_database"
@@ -524,6 +530,90 @@ abstract class NovaDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Additive v10 -> v11 migration adding durable execution claims, explicit approval grants,
+         * and persisted no-progress/budget state. Preserves all v10 rows, IDs, and foreign keys.
+         */
+        val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `execution_claims` (
+                        `claimId` TEXT NOT NULL,
+                        `taskId` TEXT NOT NULL,
+                        `stepId` TEXT NOT NULL,
+                        `planVersion` INTEGER NOT NULL,
+                        `sourceTag` TEXT NOT NULL,
+                        `actionKind` TEXT NOT NULL,
+                        `toolId` TEXT NOT NULL,
+                        `argFingerprint` TEXT NOT NULL,
+                        `targetIdentity` TEXT,
+                        `approvalGrantId` TEXT,
+                        `preObservationId` TEXT,
+                        `postObservationId` TEXT,
+                        `dispatchAttemptId` TEXT,
+                        `state` TEXT NOT NULL,
+                        `doNotRetry` INTEGER NOT NULL,
+                        `isFinalCommit` INTEGER NOT NULL,
+                        `reconciliationNote` TEXT,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`claimId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_execution_claims_taskId` ON `execution_claims` (`taskId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_execution_claims_state` ON `execution_claims` (`state`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_execution_claims_updatedAtMs` ON `execution_claims` (`updatedAtMs`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_execution_claims_taskId_stepId_planVersion` ON `execution_claims` (`taskId`, `stepId`, `planVersion`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `approval_grants` (
+                        `grantId` TEXT NOT NULL,
+                        `taskId` TEXT NOT NULL,
+                        `stepId` TEXT NOT NULL,
+                        `scope` TEXT NOT NULL,
+                        `canonicalFingerprint` TEXT NOT NULL,
+                        `resolvedArgsSummary` TEXT NOT NULL,
+                        `targetIdentity` TEXT,
+                        `actionKind` TEXT NOT NULL,
+                        `planVersion` INTEGER NOT NULL,
+                        `userVisibleSummary` TEXT NOT NULL,
+                        `explicitUserConsent` INTEGER NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `expiresAtMs` INTEGER NOT NULL,
+                        `revokedAtMs` INTEGER,
+                        `consumedAtMs` INTEGER,
+                        PRIMARY KEY(`grantId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_approval_grants_taskId` ON `approval_grants` (`taskId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_approval_grants_stepId` ON `approval_grants` (`stepId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_approval_grants_canonicalFingerprint` ON `approval_grants` (`canonicalFingerprint`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_approval_grants_expiresAtMs` ON `approval_grants` (`expiresAtMs`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `execution_no_progress_state` (
+                        `taskId` TEXT NOT NULL,
+                        `consecutiveFailures` INTEGER NOT NULL,
+                        `lastStepErrorSignaturesJson` TEXT NOT NULL,
+                        `seenPlanSignaturesJson` TEXT NOT NULL,
+                        `signatureCountsJson` TEXT NOT NULL,
+                        `reservedAiRequests` INTEGER NOT NULL,
+                        `reconciledAiRequests` INTEGER NOT NULL,
+                        `reservedTokens` INTEGER NOT NULL,
+                        `reconciledTokens` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`taskId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         val ALL_MIGRATIONS: Array<Migration>
             get() = arrayOf(
                 MIGRATION_1_2,
@@ -534,7 +624,8 @@ abstract class NovaDatabase : RoomDatabase() {
                 MIGRATION_6_7,
                 MIGRATION_7_8,
                 MIGRATION_8_9,
-                MIGRATION_9_10
+                MIGRATION_9_10,
+                MIGRATION_10_11
             )
 
         @Volatile

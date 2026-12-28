@@ -109,7 +109,8 @@ class ChatViewModel(
     private val toolExecutionRepository: ToolExecutionRepository? = null,
     private val agentOrchestrator: AgentOrchestrator? = null,
     private val longTermMemoryManager: com.example.memory.LongTermMemoryManager? = null,
-    private val providerConnectionTracker: ProviderConnectionTracker? = null
+    private val providerConnectionTracker: ProviderConnectionTracker? = null,
+    private val dispatchGateway: com.example.agent.control.ExecutionDispatchGateway? = null
 ) : ViewModel() {
 
     private val activeConversationIdFlow = MutableStateFlow<String?>(null)
@@ -933,7 +934,8 @@ class ChatViewModel(
                     arguments = call.arguments,
                     userConfirmed = false,
                     privacyRedactLogs = privacyRedactLogs,
-                    followUpRound = toolRound + 1
+                    followUpRound = toolRound + 1,
+                    sourceTag = com.example.agent.control.ExecutionDispatchGateway.SOURCE_CHAT_AUTO_LOW_RISK
                 )
             }
         }
@@ -986,21 +988,33 @@ class ChatViewModel(
             if (action.callId == callId) action.copy(state = ChatToolActionState.RUNNING) else action
         }
 
-        val result = engine.execute(
-            ToolExecutionRequest(
-                toolId = toolId,
-                parameters = arguments,
-                requestedByConversationId = conversationId,
-                userConfirmed = userConfirmed,
-                context = ToolExecutionContext(
-                    conversationId = conversationId,
-                    source = sourceTag,
+        val gateway = dispatchGateway
+        val result = if (gateway != null) {
+            gateway.dispatchToolAction(
+                request = ToolExecutionRequest(
+                    toolId = toolId,
+                    parameters = arguments,
+                    requestedByConversationId = conversationId,
                     userConfirmed = userConfirmed,
-                    privacyRedactLogs = privacyRedactLogs,
-                    approvedActionFingerprint = approvedFingerprint
-                )
+                    context = ToolExecutionContext(
+                        conversationId = conversationId,
+                        source = sourceTag,
+                        userConfirmed = userConfirmed,
+                        privacyRedactLogs = privacyRedactLogs,
+                        approvedActionFingerprint = approvedFingerprint
+                    )
+                ),
+                sourceTag = sourceTag,
+                taskId = "chat_${conversationId.take(12)}_$callId",
+                stepId = callId,
+                objective = "Chat tool $toolId"
             )
-        )
+        } else {
+            ToolExecutionResult.Failed(
+                error = "ExecutionDispatchGateway unavailable; direct unserialized tool dispatch is disabled.",
+                errorType = com.example.domain.model.ToolErrorType.EXECUTION_FAILED
+            )
+        }
 
         val (newState, summary, detail) = when (result) {
             is ToolExecutionResult.Succeeded -> {

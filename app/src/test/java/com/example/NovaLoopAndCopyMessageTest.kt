@@ -566,7 +566,7 @@ class NovaLoopAndCopyMessageTest {
         val uiTool = ScriptedTool(
             simpleToolDef("ui_automation", "UI Automation", ToolCategory.ACCESSIBILITY, "Clicks button")
         ) {
-            ToolResult("ui_automation", success = true, summary = "Clicked Confirm", data = mapOf("verified" to "true"))
+            ToolResult("ui_automation", success = true, summary = "Clicked Confirm", data = mapOf("verified" to "true", "ui_transitions_count" to "1"))
         }
         val planJson = """{"rationale":"check then click","completion_criteria":["clicked"],"steps":[{"id":"s1","description":"Read device info","objective":"read","tool_id":"device_info","arguments":{},"risk":"LOW"},{"id":"s2","description":"Tap Confirm","objective":"click","tool_id":"ui_automation","arguments":{"action":"click","text":"Confirm"},"depends_on":["s1"],"risk":"LOW"}]}"""
         val ai = FakeAiProvider(responses = mutableListOf(completedAi(planJson, 30, 30)))

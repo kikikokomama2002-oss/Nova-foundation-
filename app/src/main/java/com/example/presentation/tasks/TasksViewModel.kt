@@ -100,7 +100,8 @@ class TasksViewModel(
     private val agentRepository: AgentRepository? = null,
     private val credentialRepository: CredentialRepository? = null,
     private val scheduledTaskRepository: ScheduledTaskRepository? = null,
-    private val agentScheduleManager: AgentScheduleManager? = null
+    private val agentScheduleManager: AgentScheduleManager? = null,
+    private val dispatchGateway: com.example.agent.control.ExecutionDispatchGateway? = null
 ) : ViewModel() {
 
     private val displayModeFlow = MutableStateFlow(TasksDisplayMode.TASKS)
@@ -443,23 +444,36 @@ class TasksViewModel(
                             )
                         }
                     } else {
-                        result = engine.execute(
-                            ToolExecutionRequest(
-                                toolId = step.toolId,
-                                parameters = args,
-                                requestedByConversationId = task.sourceConversationId,
-                                userConfirmed = true,
-                                context = ToolExecutionContext(
-                                    conversationId = task.sourceConversationId,
-                                    taskId = taskId,
-                                    stepIndex = step.stepIndex,
-                                    source = "TASKS_QUEUE",
+                        val gateway = dispatchGateway
+                        result = if (gateway != null) {
+                            gateway.dispatchToolAction(
+                                request = ToolExecutionRequest(
+                                    toolId = step.toolId,
+                                    parameters = args,
+                                    requestedByConversationId = task.sourceConversationId,
                                     userConfirmed = true,
-                                    privacyRedactLogs = redact,
-                                    approvedActionFingerprint = fingerprint
-                                )
+                                    context = ToolExecutionContext(
+                                        conversationId = task.sourceConversationId,
+                                        taskId = taskId,
+                                        stepIndex = step.stepIndex,
+                                        source = com.example.agent.control.ExecutionDispatchGateway.SOURCE_TASKS_QUEUE,
+                                        userConfirmed = true,
+                                        privacyRedactLogs = redact,
+                                        approvedActionFingerprint = fingerprint
+                                    )
+                                ),
+                                sourceTag = com.example.agent.control.ExecutionDispatchGateway.SOURCE_TASKS_QUEUE,
+                                taskId = taskId,
+                                stepId = step.id,
+                                planVersion = 1,
+                                objective = task.title
                             )
-                        )
+                        } else {
+                            ToolExecutionResult.Failed(
+                                error = "ExecutionDispatchGateway unavailable; direct task dispatch is disabled.",
+                                errorType = com.example.domain.model.ToolErrorType.EXECUTION_FAILED
+                            )
+                        }
                     }
 
                     when (result) {

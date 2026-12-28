@@ -70,9 +70,10 @@ class AgentExecutionController(
     private val settleFn: suspend (Long) -> Unit = { ms -> if (ms > 0) delay(ms) },
     private val clockFn: () -> Long = { System.currentTimeMillis() },
     private val onLedgerEvent: (suspend (taskId: String, eventType: String, message: String, detail: String?) -> Unit)? = null,
-    val hasLiveObservationProvider: Boolean = true
+    val hasLiveObservationProvider: Boolean = true,
+    private val executionMutex: Mutex = Mutex(),
+    val journalRepository: ExecutionJournalRepository? = null
 ) {
-    private val executionMutex = Mutex()
     private val sessions = ConcurrentHashMap<String, ActiveTaskSession>()
 
     @Volatile
@@ -161,6 +162,38 @@ class AgentExecutionController(
     fun failureEventsForTask(taskId: String): List<StructuredFailureEvent> =
         failureDeduplicator.eventsForTask(taskId)
 
+    /**
+     * Checks whether any durable DISPATCHED/UNCERTAIN/UNRECONCILABLE claims exist for [taskId].
+     * Transitions interrupted DISPATCHED claims to UNCERTAIN (doNotRetry = true) so resume cannot double-fire.
+     */
+    suspend fun reconcileTaskOnResume(taskId: String): List<com.example.data.local.ExecutionClaimEntity> {
+        val repo = journalRepository ?: return emptyList()
+        val existing = repo.getUncertainOrDispatchedClaims(taskId)
+        val now = clockFn()
+        existing.forEach { claim ->
+            if (claim.state == DurableExecutionState.DISPATCHED.name) {
+                repo.transitionClaim(
+                    claimId = claim.claimId,
+                    expectedState = DurableExecutionState.DISPATCHED,
+                    newState = DurableExecutionState.UNCERTAIN,
+                    doNotRetry = true,
+                    reconciliationNote = "Interrupted while in DISPATCHED state; verify before retrying.",
+                    nowMs = now
+                )
+            }
+        }
+        return repo.getUncertainOrDispatchedClaims(taskId)
+    }
+
+    suspend fun revokeTaskApprovals(taskId: String) {
+        sessions[taskId]?.let { session ->
+            session.approvalPolicy = session.approvalPolicy?.withCancelled()
+            session.lastConfirmedStepId = null
+            session.lastConfirmedFingerprint = null
+        }
+        journalRepository?.revokeGrantsForTask(taskId, clockFn())
+    }
+
     data class AdmittedStepTicket(
         val session: ActiveTaskSession,
         val proposal: ControlPlaneProposal,
@@ -192,7 +225,7 @@ class AgentExecutionController(
         maxIterations: Int = 16,
         maxDurationMs: Long = 120_000L,
         expectedTopologyHash: String? = null
-    ): AdmittedStepTicket {
+    ): AdmittedStepTicket = executionMutex.withLock {
         val session = sessions.getOrPut(taskId) {
             ActiveTaskSession(
                 taskId = taskId,
@@ -448,7 +481,7 @@ class AgentExecutionController(
         maxIterations: Int = 16,
         maxDurationMs: Long = 120_000L,
         elapsedMsOverride: Long? = null
-    ): ControllerStepOutcome {
+    ): ControllerStepOutcome = executionMutex.withLock {
         val session = sessions.getOrPut(taskId) {
             ActiveTaskSession(
                 taskId = taskId,
@@ -572,11 +605,108 @@ class AgentExecutionController(
                 ?: effectiveProposal.currentFingerprint?.takeIf { approvedByFingerprint }
         )
 
+        // Durable claim & reconciliation gate before touching the motor.
+        val journal = journalRepository
+        val claimEntity = if (journal != null) {
+            val blockingClaims = journal.getUncertainOrDispatchedClaims(taskId)
+                .filter { it.stepId == effectiveProposal.stepId && it.isFinalCommit }
+            if (blockingClaims.isNotEmpty()) {
+                val blockedDecision = AdmissionDecision(
+                    verdict = AdmissionVerdict.REQUIRE_CONFIRMATION,
+                    reason = "Prior final-commit attempt for \"${effectiveProposal.description}\" is ${blockingClaims.first().state}; refusing blind redispatch until reconciled.",
+                    ruleId = "uncertain_commit_reconciliation_required",
+                    shouldPauseForUser = true
+                )
+                ledger.recordTransition(ControlPlaneTaskState.WAITING_FOR_USER, blockedDecision.reason, clockFn())
+                return@withLock ControllerStepOutcome(
+                    proposal = effectiveProposal,
+                    decision = blockedDecision,
+                    preObservation = preObs,
+                    postObservation = null,
+                    dispatch = null,
+                    verification = VerificationOutcome(
+                        state = ActionVerificationState.UNCERTAIN,
+                        summary = blockedDecision.reason,
+                        preObservationId = preObs.observationId,
+                        actionAccepted = false,
+                        actionDispatched = false,
+                        requiresUserAction = true,
+                        remainingUserAction = blockedDecision.reason
+                    ),
+                    effectiveGeneration = session.generation.get()
+                )
+            }
+            val claimed = journal.claimStepAtomically(
+                taskId = taskId,
+                stepId = effectiveProposal.stepId,
+                planVersion = effectiveProposal.generation,
+                sourceTag = executionContext.source,
+                actionKind = effectiveProposal.actionKind,
+                toolId = effectiveProposal.toolId,
+                argFingerprint = effectiveProposal.currentFingerprint ?: effectiveProposal.actionSignature(),
+                targetIdentity = effectiveProposal.targetDescription ?: effectiveProposal.targetPackage,
+                approvalGrantId = null,
+                preObservationId = preObs.observationId,
+                isFinalCommit = effectiveProposal.isFinalCommit,
+                nowMs = clockFn()
+            )
+            val entity = when (claimed) {
+                is ClaimStepResult.Claimed -> claimed.claim
+                is ClaimStepResult.AlreadyExists -> {
+                    val existingState = DurableExecutionState.entries.find { it.name == claimed.existing.state }
+                    if (existingState?.blocksBlindRetry == true) {
+                        val blockedDecision = AdmissionDecision(
+                            verdict = AdmissionVerdict.REQUIRE_CONFIRMATION,
+                            reason = "Step \"${effectiveProposal.description}\" already has durable state ${claimed.existing.state}; refusing duplicate dispatch.",
+                            ruleId = "duplicate_claim_blocked",
+                            shouldPauseForUser = true
+                        )
+                        return@withLock ControllerStepOutcome(
+                            proposal = effectiveProposal,
+                            decision = blockedDecision,
+                            preObservation = preObs,
+                            postObservation = null,
+                            dispatch = null,
+                            verification = VerificationOutcome(
+                                state = ActionVerificationState.UNCERTAIN,
+                                summary = blockedDecision.reason,
+                                preObservationId = preObs.observationId,
+                                actionAccepted = false,
+                                actionDispatched = false,
+                                requiresUserAction = true,
+                                remainingUserAction = blockedDecision.reason
+                            ),
+                            effectiveGeneration = session.generation.get()
+                        )
+                    }
+                    claimed.existing
+                }
+            }
+            journal.transitionClaim(
+                claimId = entity.claimId,
+                expectedState = DurableExecutionState.ADMITTED,
+                newState = DurableExecutionState.DISPATCHED,
+                dispatchAttemptId = "att_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                nowMs = clockFn()
+            )
+            entity
+        } else null
+
         session.iterationsUsed++
         ledger.recordTransition(ControlPlaneTaskState.EXECUTING, "Dispatching ${effectiveProposal.stepId}", clockFn())
         val dispatch = try {
             motor.dispatch(effectiveProposal, preObs, authorizedContext)
         } catch (ce: CancellationException) {
+            if (claimEntity != null && journal != null) {
+                journal.transitionClaim(
+                    claimId = claimEntity.claimId,
+                    expectedState = DurableExecutionState.DISPATCHED,
+                    newState = if (effectiveProposal.isFinalCommit) DurableExecutionState.UNCERTAIN else DurableExecutionState.FAILED,
+                    doNotRetry = effectiveProposal.isFinalCommit,
+                    reconciliationNote = "Cancelled during dispatch.",
+                    nowMs = clockFn()
+                )
+            }
             session.isCancelled.set(true)
             runCatching { motor.releaseHeldInputs() }
             ledger.recordTransition(ControlPlaneTaskState.CANCELLED, "Cancelled during dispatch of ${effectiveProposal.stepId}.", clockFn())
@@ -620,6 +750,26 @@ class AgentExecutionController(
                 timestampMs = clockFn()
             )
         )
+        if (claimEntity != null && journal != null) {
+            val durableState = when (verification.state) {
+                ActionVerificationState.VERIFIED -> DurableExecutionState.VERIFIED
+                ActionVerificationState.EXPECTED_CHANGE_OBSERVED -> DurableExecutionState.OBSERVED
+                ActionVerificationState.UNCERTAIN -> DurableExecutionState.UNCERTAIN
+                ActionVerificationState.UNVERIFIED ->
+                    if (verification.requiresUserAction) DurableExecutionState.WAITING_USER else DurableExecutionState.UNVERIFIED
+                ActionVerificationState.FAILED -> DurableExecutionState.FAILED
+                ActionVerificationState.NOT_CHECKED -> DurableExecutionState.UNVERIFIED
+            }
+            journal.transitionClaim(
+                claimId = claimEntity.claimId,
+                expectedState = DurableExecutionState.DISPATCHED,
+                newState = durableState,
+                postObservationId = postObs.observationId,
+                doNotRetry = durableState == DurableExecutionState.UNCERTAIN,
+                reconciliationNote = verification.summary,
+                nowMs = clockFn()
+            )
+        }
         if (verification.state == ActionVerificationState.VERIFIED) {
             ledger.markStepCompleted(effectiveProposal.stepId, effectiveProposal.isFinalCommit, verified = true)
         } else if (verification.state == ActionVerificationState.EXPECTED_CHANGE_OBSERVED) {

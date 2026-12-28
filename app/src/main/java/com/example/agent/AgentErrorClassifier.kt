@@ -60,7 +60,8 @@ object AgentErrorClassifier {
 
     fun classifyToolResult(
         result: ToolExecutionResult,
-        attempt: Int = 0
+        attempt: Int = 0,
+        isFinalCommit: Boolean = false
     ): ClassifiedAgentError {
         return when (result) {
             is ToolExecutionResult.MissingPermission -> ClassifiedAgentError(
@@ -83,10 +84,14 @@ object AgentErrorClassifier {
             )
             is ToolExecutionResult.TimedOut -> ClassifiedAgentError(
                 category = AgentErrorCategory.TIMEOUT,
-                message = "Timed out after ${result.timeoutMs} ms.",
-                retryable = true,
+                message = if (isFinalCommit) {
+                    "Timed out after ${result.timeoutMs} ms during final commit; outcome is uncertain and was not retried."
+                } else {
+                    "Timed out after ${result.timeoutMs} ms."
+                },
+                retryable = !isFinalCommit,
                 shouldReplan = false,
-                recommendedBackoffMs = computeBackoffMs(attempt)
+                recommendedBackoffMs = if (!isFinalCommit) computeBackoffMs(attempt) else 0L
             )
             is ToolExecutionResult.Cancelled -> ClassifiedAgentError(
                 category = AgentErrorCategory.USER_CANCELLED,
@@ -106,10 +111,16 @@ object AgentErrorClassifier {
                     ToolErrorType.CANCELLED -> AgentErrorCategory.USER_CANCELLED
                     ToolErrorType.EXECUTION_FAILED -> AgentErrorCategory.TOOL_FAILURE
                 }
-                val retryable = category == AgentErrorCategory.TIMEOUT ||
-                    (category == AgentErrorCategory.TOOL_FAILURE && attempt < 1)
-                val shouldReplan = category == AgentErrorCategory.UNEXPECTED_RESULT ||
-                    category == AgentErrorCategory.INVALID_PLAN_OR_ARGS
+                val retryable = if (isFinalCommit) {
+                    false
+                } else {
+                    category == AgentErrorCategory.TIMEOUT ||
+                        (category == AgentErrorCategory.TOOL_FAILURE && attempt < 1)
+                }
+                val shouldReplan = !isFinalCommit && (
+                    category == AgentErrorCategory.UNEXPECTED_RESULT ||
+                        category == AgentErrorCategory.INVALID_PLAN_OR_ARGS
+                    )
                 ClassifiedAgentError(
                     category = category,
                     message = result.error,

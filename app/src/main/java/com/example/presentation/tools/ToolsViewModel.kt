@@ -54,7 +54,8 @@ class ToolsViewModel(
     private val preferencesRepository: PreferencesRepository,
     private val toolHealthRepository: ToolHealthRepository? = null,
     private val compatibilityResolver: ToolCompatibilityResolver? = null,
-    private val safGrantRepository: SafGrantRepository? = null
+    private val safGrantRepository: SafGrantRepository? = null,
+    private val dispatchGateway: com.example.agent.control.ExecutionDispatchGateway? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(loadInitialState())
@@ -177,19 +178,29 @@ class ToolsViewModel(
             val redact = runCatching {
                 preferencesRepository.preferencesFlow.first().privacyRedactLogs
             }.getOrDefault(true)
-            val result = toolExecutionEngine.execute(
-                ToolExecutionRequest(
-                    toolId = tool.id,
-                    parameters = args,
-                    requestedByConversationId = null,
-                    userConfirmed = userConfirmed,
-                    context = ToolExecutionContext(
-                        source = "TOOLS_UI",
+            val gateway = dispatchGateway
+            val result = if (gateway != null) {
+                gateway.dispatchToolAction(
+                    request = ToolExecutionRequest(
+                        toolId = tool.id,
+                        parameters = args,
+                        requestedByConversationId = null,
                         userConfirmed = userConfirmed,
-                        privacyRedactLogs = redact
-                    )
+                        context = ToolExecutionContext(
+                            source = com.example.agent.control.ExecutionDispatchGateway.SOURCE_TOOLS_UI,
+                            userConfirmed = userConfirmed,
+                            privacyRedactLogs = redact
+                        )
+                    ),
+                    sourceTag = com.example.agent.control.ExecutionDispatchGateway.SOURCE_TOOLS_UI,
+                    objective = "Tools UI ${tool.name}"
                 )
-            )
+            } else {
+                ToolExecutionResult.Failed(
+                    error = "ExecutionDispatchGateway unavailable; direct unserialized tool dispatch is disabled.",
+                    errorType = com.example.domain.model.ToolErrorType.EXECUTION_FAILED
+                )
+            }
             _uiState.update {
                 it.copy(
                     isRunning = false,

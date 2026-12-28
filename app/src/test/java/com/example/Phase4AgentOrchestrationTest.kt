@@ -516,7 +516,7 @@ class Phase4AgentOrchestrationTest {
     fun approvalGating_pausesOnHighRisk_runsOnApprove_stopsCleanlyOnDeny() = runTest {
         val highTool = ScriptedTool(highRiskTool("saf_file_manage")) { _, ctx ->
             assertTrue("Must require userConfirmed=true", ctx.userConfirmed)
-            ToolResult("saf_file_manage", true, "Deleted old.txt", data = mapOf("deleted" to "old.txt"))
+            ToolResult("saf_file_manage", true, "Deleted old.txt", data = mapOf("deleted" to "old.txt", "verified" to "true"))
         }
         val provider = FakeAiProvider(
             responses = mutableListOf(

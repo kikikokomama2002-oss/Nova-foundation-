@@ -51,7 +51,8 @@ class NovaViewModelFactory(
                 toolExecutionRepository = container.toolExecutionRepository,
                 agentOrchestrator = container.agentOrchestrator,
                 longTermMemoryManager = container.longTermMemoryManager,
-                providerConnectionTracker = container.providerConnectionTracker
+                providerConnectionTracker = container.providerConnectionTracker,
+                dispatchGateway = container.executionDispatchGateway
             ) as T
 
             modelClass.isAssignableFrom(TasksViewModel::class.java) -> TasksViewModel(
@@ -64,7 +65,8 @@ class NovaViewModelFactory(
                 agentRepository = container.agentRepository,
                 credentialRepository = container.credentialRepository,
                 scheduledTaskRepository = container.scheduledTaskRepository,
-                agentScheduleManager = container.agentScheduleManager
+                agentScheduleManager = container.agentScheduleManager,
+                dispatchGateway = container.executionDispatchGateway
             ) as T
 
             modelClass.isAssignableFrom(PermissionsViewModel::class.java) -> PermissionsViewModel(
@@ -78,7 +80,8 @@ class NovaViewModelFactory(
                 preferencesRepository = container.preferencesRepository,
                 toolHealthRepository = container.toolHealthRepository,
                 compatibilityResolver = container.toolCompatibilityResolver,
-                safGrantRepository = container.safGrantRepository
+                safGrantRepository = container.safGrantRepository,
+                dispatchGateway = container.executionDispatchGateway
             ) as T
 
             modelClass.isAssignableFrom(MemoryViewModel::class.java) -> MemoryViewModel(
@@ -132,7 +135,8 @@ class NovaViewModelFactory(
                 optimizationManager = container.optimizationManager,
                 safGrantRepository = container.safGrantRepository,
                 customProviderRepository = container.customProviderRepository,
-                uiAutomationBridge = container.accessibilityUiAutomationBridge
+                uiAutomationBridge = container.accessibilityUiAutomationBridge,
+                dispatchGateway = container.executionDispatchGateway
             ) as T
 
             modelClass.isAssignableFrom(ShizukuViewModel::class.java) -> ShizukuViewModel(
