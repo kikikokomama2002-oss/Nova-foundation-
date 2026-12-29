@@ -417,9 +417,9 @@ fun NovaNavShell(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(modifier = Modifier.height(4.dp))
-                val items = listOf(NovaDestination.SKYDIVING, NovaDestination.CHAT) + NovaDestination.nineMainSections.filter {
+                val items = (listOf(NovaDestination.SKYDIVING, NovaDestination.CHAT) + NovaDestination.nineMainSections.filter {
                     it != NovaDestination.HOME
-                } + listOf(NovaDestination.SHIZUKU)
+                } + listOf(NovaDestination.SHIZUKU)).distinct()
                 items.chunked(2).forEach { pair ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),

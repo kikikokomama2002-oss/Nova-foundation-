@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   build-debug:
-    name: Test & Build NOVA v12.0 Debug APK
+    name: Test & Build NOVA v13.0 Skydiving Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -80,13 +80,63 @@ jobs:
       - name: Run unit & Robolectric tests
         run: ./gradlew :app:testDebugUnitTest --console=plain
 
+      - name: Remove any stale debug APK outputs
+        run: rm -rf app/build/outputs/apk/debug/
+
       - name: Build Debug APK
         run: ./gradlew :app:assembleDebug --console=plain
+
+      - name: Verify SKYDIVING merged manifest entries and artifact identity
+        run: |
+          set -euo pipefail
+          MERGED_MANIFEST="app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml"
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          METADATA_PATH="app/build/outputs/apk/debug/output-metadata.json"
+
+          test -f "$MERGED_MANIFEST" || { echo "ERROR: Merged manifest not found at $MERGED_MANIFEST"; exit 1; }
+          test -f "$APK_PATH" || { echo "ERROR: Built APK not found at $APK_PATH"; exit 1; }
+          test -f "$METADATA_PATH" || { echo "ERROR: Metadata not found at $METADATA_PATH"; exit 1; }
+
+          for entry in \
+            'com.example.skydiving.SkydivingOverlayService' \
+            'android.permission.RECORD_AUDIO' \
+            'android.permission.SYSTEM_ALERT_WINDOW' \
+            'android.permission.FOREGROUND_SERVICE_MICROPHONE'; do
+            if ! grep -q "$entry" "$MERGED_MANIFEST"; then
+              echo "ERROR: Missing required SKYDIVING entry in merged manifest: $entry"
+              exit 1
+            fi
+          done
+
+          grep -q '"applicationId": *"com.aistudio.novaai.kqvtxm"' "$METADATA_PATH" || { echo "ERROR: Unexpected applicationId in $METADATA_PATH"; exit 1; }
+          grep -q '"versionCode": *13' "$METADATA_PATH" || { echo "ERROR: Expected versionCode 13 in $METADATA_PATH"; exit 1; }
+          grep -q '"versionName": *"13.0"' "$METADATA_PATH" || { echo "ERROR: Expected versionName 13.0 in $METADATA_PATH"; exit 1; }
+          grep -q '"outputFile": *"app-debug.apk"' "$METADATA_PATH" || { echo "ERROR: Expected outputFile app-debug.apk in $METADATA_PATH"; exit 1; }
+
+          echo "=== Verified SKYDIVING Release Artifact ==="
+          echo "Commit SHA: $(git rev-parse HEAD)"
+          echo "APK Path: $APK_PATH"
+          echo "APK Size (bytes): $(stat -c '%s' "$APK_PATH")"
+          echo "APK SHA-256: $(sha256sum "$APK_PATH")"
+          cat "$METADATA_PATH"
+
+          if [ -x "${ANDROID_HOME:-/opt/android/sdk}/cmdline-tools/latest/bin/apkanalyzer" ]; then
+            APKANALYZER="${ANDROID_HOME:-/opt/android/sdk}/cmdline-tools/latest/bin/apkanalyzer"
+            APK_MANIFEST="$("$APKANALYZER" manifest print "$APK_PATH")"
+            for entry in \
+              'com.example.skydiving.SkydivingOverlayService' \
+              'android.permission.RECORD_AUDIO' \
+              'android.permission.SYSTEM_ALERT_WINDOW' \
+              'android.permission.FOREGROUND_SERVICE_MICROPHONE'; do
+              printf '%s\n' "$APK_MANIFEST" | grep -q "$entry" || { echo "ERROR: Missing required SKYDIVING entry in packaged APK manifest: $entry"; exit 1; }
+            done
+            echo "Packaged APK manifest entries verified via apkanalyzer."
+          fi
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NOVA-v12.0-debug-apk
+          name: NOVA-v13.0-skydiving-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 30
@@ -95,7 +145,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: NOVA-v12.0-test-reports
+          name: NOVA-v13.0-skydiving-test-reports
           path: |
             app/build/test-results/testDebugUnitTest/
             app/build/reports/tests/testDebugUnitTest/

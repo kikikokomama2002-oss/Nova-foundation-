@@ -125,7 +125,7 @@ enum class NovaDestination(
             listOf(HOME, CHAT, TASKS, TOOLS)
 
         val nineMainSections: List<NovaDestination> =
-            listOf(HOME, TASKS, PERMISSIONS, MEMORY, TOOLS, ACTIVITY, VOICE, AI_MODELS, SETTINGS)
+            listOf(HOME, TASKS, PERMISSIONS, MEMORY, TOOLS, ACTIVITY, SKYDIVING, AI_MODELS, SETTINGS)
 
         const val CHAT_WITH_DRAFT_ROUTE = "chat?draft={draft}"
 

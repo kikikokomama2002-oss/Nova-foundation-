@@ -301,7 +301,7 @@ fun HomeScreen(
                                             "Registry"
                                         }
                                         NovaDestination.SETTINGS -> state.reliabilityScore?.let { "$it/100" }
-                                        NovaDestination.VOICE -> "Planned"
+                                        NovaDestination.SKYDIVING -> "Live"
                                         else -> null
                                     },
                                     onClick = { onNavigate(dest) },
