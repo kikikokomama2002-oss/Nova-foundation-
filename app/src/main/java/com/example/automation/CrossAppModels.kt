@@ -180,7 +180,14 @@ data class AccessibleNode(
     val supportsScrollForward: Boolean = false,
     val supportsScrollBackward: Boolean = false,
     val supportsImeEnter: Boolean = false,
-    val children: List<AccessibleNode> = emptyList()
+    val children: List<AccessibleNode> = emptyList(),
+    val isSelected: Boolean = false,
+    val isCheckable: Boolean = false,
+    val isPassword: Boolean = false,
+    val isHeading: Boolean = false,
+    val stateDescription: String? = null,
+    val depth: Int = 0,
+    val parentNodeId: String? = null
 ) {
     val isEffectivelyClickable: Boolean
         get() = isClickable || hasClickableAncestor || supportsClick
@@ -201,7 +208,12 @@ data class UiScreenSnapshot(
     val packageName: String,
     val activityName: String? = null,
     val root: AccessibleNode?,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val windowTitle: String? = null,
+    val windowType: String? = null,
+    val isTruncated: Boolean = false,
+    val changeSequence: Long = 0L,
+    val captureError: String? = null
 ) {
     val allNodes: List<AccessibleNode>
         get() = root?.flatten().orEmpty()
@@ -232,10 +244,10 @@ data class UiScreenSnapshot(
             .filter { it.isVisible && it.isEnabled && it.isEffectivelyClickable }
             .flatMap { listOfNotNull(it.text?.trim()?.lowercase(), it.contentDescription?.trim()?.lowercase()) }
         val hasAllowButton = clickableLabels.any {
-            it == "allow" || it == "while using the app" || it == "only this time" || it == "allow all the time"
+            it in PERMISSION_ALLOW_LABELS
         }
         val hasDenyButton = clickableLabels.any {
-            it == "deny" || it == "don't allow" || it == "do not allow" || it == "ask every time"
+            it in PERMISSION_DENY_LABELS
         }
         return hasAllowButton && hasDenyButton
     }
@@ -256,6 +268,20 @@ data class UiScreenSnapshot(
             "com.samsung.android.permissioncontroller",
             "com.android.packageinstaller",
             "com.google.android.packageinstaller"
+        )
+        private val PERMISSION_ALLOW_LABELS = setOf(
+            "allow", "while using the app", "only this time", "allow all the time",
+            "سماح", "أثناء استخدام التطبيق", "هذه المرة فقط",
+            "permitir", "mientras la app está en uso", "solo esta vez",
+            "autoriser", "lorsque l'application est active", "uniquement cette fois",
+            "zulassen", "bei nutzung der app", "nur dieses mal"
+        )
+        private val PERMISSION_DENY_LABELS = setOf(
+            "deny", "don't allow", "do not allow", "ask every time",
+            "رفض", "عدم السماح", "السؤال كل مرة",
+            "denegar", "no permitir", "preguntar siempre",
+            "refuser", "ne pas autoriser", "toujours demander",
+            "ablehnen", "nicht zulassen", "jedes mal fragen"
         )
     }
 }

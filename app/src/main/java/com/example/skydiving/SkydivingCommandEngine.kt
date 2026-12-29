@@ -109,9 +109,24 @@ class NovaProviderSkydivingAiPlanner(
             "click" -> {
                 val idx = json.optInt("index", -1).takeIf { it > 0 }
                 val target = json.optString("target").trim().takeIf { it.isNotEmpty() }
+                val roleHint = json.optString("role").trim().takeIf { it.isNotEmpty() }
                 if (idx == null && target == null) null
                 else SkydivingCommandEngine.applySafetyClassification(
-                    SkydivingActionPlan.ClickElement(targetQuery = target, targetIndex = idx)
+                    SkydivingActionPlan.ClickElement(targetQuery = target, targetIndex = idx, roleHint = roleHint)
+                )
+            }
+            "toggle" -> {
+                val idx = json.optInt("index", -1).takeIf { it > 0 }
+                val target = json.optString("target").trim().takeIf { it.isNotEmpty() }
+                val desired = json.optBoolean("enabled", true)
+                SkydivingActionPlan.ToggleElement(targetQuery = target, targetIndex = idx, desiredChecked = desired)
+            }
+            "find" -> {
+                val target = json.optString("target").trim()
+                if (target.isEmpty()) null
+                else SkydivingActionPlan.FindElement(
+                    targetQuery = target,
+                    roleHint = json.optString("role").trim().takeIf { it.isNotEmpty() }
                 )
             }
             "type" -> {
@@ -213,6 +228,8 @@ class SkydivingCommandEngine(
             lower.contains("read screen") ||
             lower.contains("what's on my screen") ||
             lower.contains("what is on my screen") ||
+            lower.contains("what is currently on my screen") ||
+            lower.contains("what's currently on my screen") ||
             lower.contains("describe this screen") ||
             lower.contains("what do you see") ||
             lower == "read this"
@@ -220,13 +237,19 @@ class SkydivingCommandEngine(
             return SkydivingActionPlan.ReadScreen
         }
 
+        // 5b. Find / locate an element on screen without tapping it.
+        parseFindCommand(stripped)?.let { return it }
+
+        // 5c. Toggle switch/setting on or off safely with current-state check.
+        parseToggleCommand(stripped)?.let { return it }
+
         // 6. Type / enter text commands.
         parseTypeCommand(stripped)?.let { return it }
 
-        // 7. Open app commands (avoid hijacking "open settings menu" on current screen if it matches a visible button).
+        // 7. Open app or ordinal list item ("open the second conversation").
         parseOpenAppCommand(stripped, screen)?.let { return it }
 
-        // 8. Click / tap / select element commands (supports ordinals like "second one" and labels).
+        // 8. Click / tap / select element commands (supports ordinals like "second one" and role hints).
         parseClickCommand(stripped)?.let { return applySafetyClassification(it) }
 
         // 9. Optional AI planner fallback when configured and utterance looks like a deliberate instruction.
@@ -306,6 +329,38 @@ class SkydivingCommandEngine(
         return null
     }
 
+    private fun parseFindCommand(text: String): SkydivingActionPlan.FindElement? {
+        val regex = Regex("""^(?:find|locate|where is|show me)\s+(?:the\s+)?(.+)$""", RegexOption.IGNORE_CASE)
+        val match = regex.matchEntire(text) ?: return null
+        val rawTarget = match.groupValues[1].trim()
+        if (rawTarget.isEmpty()) return null
+        val (cleanTarget, roleHint) = extractRoleSuffix(rawTarget)
+        if (cleanTarget.isEmpty()) return null
+        return SkydivingActionPlan.FindElement(targetQuery = cleanTarget, roleHint = roleHint)
+    }
+
+    private fun parseToggleCommand(text: String): SkydivingActionPlan.ToggleElement? {
+        val turnOffRegex = Regex("""^(?:turn\s+off|switch\s+off|disable)\s+(?:the\s+)?(.+)$""", RegexOption.IGNORE_CASE)
+        val turnOnRegex = Regex("""^(?:turn\s+on|switch\s+on|enable)\s+(?:the\s+)?(.+)$""", RegexOption.IGNORE_CASE)
+        val midOffRegex = Regex("""^(?:turn|switch)\s+(?:the\s+)?(.+?)\s+off$""", RegexOption.IGNORE_CASE)
+        val midOnRegex = Regex("""^(?:turn|switch)\s+(?:the\s+)?(.+?)\s+on$""", RegexOption.IGNORE_CASE)
+
+        val (target, desired) = when {
+            midOffRegex.matches(text) -> midOffRegex.matchEntire(text)!!.groupValues[1].trim() to false
+            midOnRegex.matches(text) -> midOnRegex.matchEntire(text)!!.groupValues[1].trim() to true
+            turnOffRegex.matches(text) -> turnOffRegex.matchEntire(text)!!.groupValues[1].trim() to false
+            turnOnRegex.matches(text) -> turnOnRegex.matchEntire(text)!!.groupValues[1].trim() to true
+            else -> return null
+        }
+        val ordinal = parseOrdinalTarget(target)
+        return SkydivingActionPlan.ToggleElement(
+            targetQuery = if (ordinal != null) null else target,
+            targetIndex = ordinal?.first,
+            desiredChecked = desired,
+            actionLabel = "${if (desired) "Turn on" else "Turn off"} ${target.ifBlank { "setting" }}"
+        )
+    }
+
     private fun parseOpenAppCommand(
         text: String,
         screen: SkydivingScreenSummary?
@@ -315,16 +370,31 @@ class SkydivingCommandEngine(
         val target = match.groupValues[1].trim()
         if (target.isEmpty()) return null
 
+        // Resolve ordinal references like "open the second conversation" against the live screen.
+        parseOrdinalTarget(target)?.let { (ordinal, roleHint) ->
+            return SkydivingActionPlan.ClickElement(
+                targetIndex = ordinal,
+                roleHint = roleHint,
+                ordinalInRole = roleHint != null,
+                actionLabel = "Open ${roleHint ?: "item"} $ordinal"
+            )
+        }
+
         // If the phrase matches a clickable menu/item right on the current screen, prefer tapping it in context.
+        val (cleanTarget, roleHint) = extractRoleSuffix(target)
         val screenMatch = screen?.elements?.firstOrNull {
-            it.isClickable && it.label.equals(target, ignoreCase = true)
+            it.isClickable && (
+                it.label.equals(target, ignoreCase = true) ||
+                    (cleanTarget.isNotEmpty() && it.label.equals(cleanTarget, ignoreCase = true))
+                )
         }
         if (screenMatch != null && !text.lowercase().endsWith(" app")) {
             return applySafetyClassification(
                 SkydivingActionPlan.ClickElement(
                     targetQuery = screenMatch.label,
                     targetIndex = screenMatch.index,
-                    resolvedNodeId = screenMatch.nodeId
+                    resolvedNodeId = screenMatch.nodeId,
+                    roleHint = roleHint
                 )
             )
         }
@@ -334,32 +404,85 @@ class SkydivingCommandEngine(
     private fun parseClickCommand(text: String): SkydivingActionPlan.ClickElement? {
         val regex = Regex("""^(?:tap|click|press|select|choose|hit)\s+(?:on\s+)?(?:the\s+)?(.+)$""", RegexOption.IGNORE_CASE)
         val match = regex.matchEntire(text) ?: return null
-        val target = match.groupValues[1].trim().removeSuffix(" button").removeSuffix(" item").trim()
-        if (target.isEmpty()) return null
+        val rawTarget = match.groupValues[1].trim()
+        if (rawTarget.isEmpty()) return null
 
-        val ordinal = parseOrdinalIndex(target)
-        return if (ordinal != null) {
-            SkydivingActionPlan.ClickElement(
+        parseOrdinalTarget(rawTarget)?.let { (ordinal, roleHint) ->
+            return SkydivingActionPlan.ClickElement(
                 targetIndex = ordinal,
-                actionLabel = "Tap item $ordinal"
+                roleHint = roleHint,
+                ordinalInRole = roleHint != null,
+                actionLabel = "Tap ${roleHint ?: "item"} $ordinal"
             )
-        } else {
-            SkydivingActionPlan.ClickElement(targetQuery = target)
         }
+
+        val (cleanTarget, roleHint) = extractRoleSuffix(rawTarget)
+        if (cleanTarget.isEmpty()) return null
+        return SkydivingActionPlan.ClickElement(
+            targetQuery = cleanTarget,
+            roleHint = roleHint
+        )
     }
 
-    private fun parseOrdinalIndex(target: String): Int? {
-        val lower = target.lowercase()
-            .replace(" one", "")
-            .replace(" option", "")
-            .replace(" result", "")
-            .replace(" item", "")
-            .trim()
-        return ORDINALS[lower] ?: Regex("""^(?:item|number|#)\s*(\d+)$""")
-            .matchEntire(lower)
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.toIntOrNull()
+    private fun extractRoleSuffix(raw: String): Pair<String, String?> {
+        val lower = raw.lowercase().trim()
+        val roleSuffixes = listOf(
+            "button" to "button",
+            "icon" to "icon",
+            "tab" to "tab",
+            "switch" to "switch",
+            "toggle" to "toggle",
+            "checkbox" to "checkbox",
+            "menu" to "menu",
+            "field" to "field",
+            "box" to "field",
+            "conversation" to "conversation",
+            "chat" to "conversation",
+            "message" to "message",
+            "setting" to "switch",
+            "option" to "item",
+            "result" to "item",
+            "item" to "item"
+        )
+        for ((suffix, role) in roleSuffixes) {
+            if (lower.endsWith(" $suffix")) {
+                return raw.dropLast(suffix.length + 1).trim() to role
+            }
+        }
+        return raw.trim() to null
+    }
+
+    private fun parseOrdinalTarget(target: String): Pair<Int, String?>? {
+        val lower = target.lowercase().trim()
+        Regex("""^(?:item|number|#)\s*(\d+)$""").matchEntire(lower)?.let { m ->
+            return (m.groupValues[1].toIntOrNull() ?: return null) to null
+        }
+        val roleWords = listOf(
+            "conversation" to "conversation",
+            "chat" to "conversation",
+            "message" to "conversation",
+            "result" to "item",
+            "option" to "item",
+            "item" to "item",
+            "tab" to "tab",
+            "switch" to "switch",
+            "setting" to "switch",
+            "toggle" to "switch",
+            "button" to "button",
+            "icon" to "icon",
+            "one" to null
+        )
+        var detectedRole: String? = null
+        var cleaned = lower
+        for ((word, role) in roleWords) {
+            if (cleaned.endsWith(" $word")) {
+                cleaned = cleaned.removeSuffix(" $word").trim()
+                detectedRole = role
+                break
+            }
+        }
+        val ordinal = ORDINALS[cleaned] ?: return null
+        return ordinal to detectedRole
     }
 
     private fun stripPrefixes(text: String): String {
@@ -441,7 +564,19 @@ class SkydivingCommandEngine(
             "publish" to "Publishing content requires your explicit approval.",
             "post" to "Posting content requires your explicit approval.",
             "factory reset" to "Resetting a device requires your explicit approval.",
-            "confirm payment" to "Confirming payment requires your explicit approval."
+            "confirm payment" to "Confirming payment requires your explicit approval.",
+            "إرسال" to "Sending a message or email requires your explicit approval.",
+            "حذف" to "Deleting content requires your explicit approval.",
+            "دفع" to "Making a payment requires your explicit approval.",
+            "enviar" to "Sending a message or email requires your explicit approval.",
+            "eliminar" to "Deleting content requires your explicit approval.",
+            "pagar" to "Making a payment requires your explicit approval.",
+            "envoyer" to "Sending a message or email requires your explicit approval.",
+            "supprimer" to "Deleting content requires your explicit approval.",
+            "payer" to "Making a payment requires your explicit approval.",
+            "senden" to "Sending a message or email requires your explicit approval.",
+            "löschen" to "Deleting content requires your explicit approval.",
+            "bezahlen" to "Making a payment requires your explicit approval."
         )
 
         /**
@@ -451,7 +586,11 @@ class SkydivingCommandEngine(
         fun applySafetyClassification(plan: SkydivingActionPlan.ClickElement): SkydivingActionPlan.ClickElement {
             val label = plan.targetQuery?.lowercase().orEmpty()
             val match = CONSEQUENTIAL_KEYWORDS.firstOrNull { (keyword, _) ->
-                Regex("\\b${Regex.escape(keyword)}\\b").containsMatchIn(label)
+                if (keyword.all { it.code < 128 }) {
+                    Regex("\\b${Regex.escape(keyword)}\\b").containsMatchIn(label)
+                } else {
+                    label.contains(keyword)
+                }
             }
             return if (match != null) {
                 plan.copy(

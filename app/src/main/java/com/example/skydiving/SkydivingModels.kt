@@ -106,7 +106,73 @@ data class SkydivingCapabilityStatus(
 }
 
 /**
- * Compact semantic representation of a visible UI node for voice understanding and indexed follow-ups.
+ * Explicit quality/freshness status for every screen observation.
+ */
+enum class SkydivingObservationStatus(val label: String) {
+    OBSERVED("Observed"),
+    PARTIAL("Partial UI tree"),
+    STALE("Stale observation"),
+    ACCESSIBILITY_UNAVAILABLE("Accessibility unavailable"),
+    TRANSITIONING("Screen transitioning"),
+    FAILED("Observation failed")
+}
+
+/**
+ * Origin of a screen observation.
+ */
+enum class SkydivingObservationSource(val label: String) {
+    ACCESSIBILITY_LIVE("Android Accessibility (Live)"),
+    NONE("Unavailable")
+}
+
+/**
+ * High-level classification of the observed foreground screen.
+ */
+enum class SkydivingScreenKind(val label: String) {
+    NORMAL("Screen"),
+    PERMISSION_PROMPT("Permission prompt"),
+    DIALOG_OVERLAY("Dialog"),
+    LOADING("Loading"),
+    EMPTY("Empty"),
+    ERROR("Error"),
+    SENSITIVE("Sensitive")
+}
+
+/**
+ * Structured comparison between two consecutive screen observations.
+ */
+data class SkydivingScreenDiff(
+    val screenChanged: Boolean,
+    val packageChanged: Boolean = false,
+    val activityChanged: Boolean = false,
+    val elementsAdded: Int = 0,
+    val elementsRemoved: Int = 0,
+    val stateChanged: Boolean = false,
+    val dialogStateChanged: Boolean = false,
+    val summary: String = ""
+)
+
+/**
+ * Full result returned by [SkydivingScreenObserver.observe].
+ * Never fabricates UI elements when Accessibility is unavailable or capture fails.
+ */
+data class SkydivingObservationResult(
+    val snapshot: com.example.automation.UiScreenSnapshot? = null,
+    val summary: SkydivingScreenSummary? = null,
+    val status: SkydivingObservationStatus,
+    val source: SkydivingObservationSource,
+    val message: String,
+    val changeSequence: Long = 0L,
+    val observedAtMs: Long = System.currentTimeMillis()
+) {
+    val isUsable: Boolean
+        get() = snapshot != null && summary != null &&
+            (status == SkydivingObservationStatus.OBSERVED || status == SkydivingObservationStatus.PARTIAL)
+}
+
+/**
+ * Compact semantic representation of a visible UI node for voice understanding,
+ * hierarchy context, multilingual matching, and indexed follow-ups.
  */
 data class SkydivingUiElement(
     val index: Int,
@@ -118,14 +184,39 @@ data class SkydivingUiElement(
     val isScrollable: Boolean,
     val isChecked: Boolean = false,
     val resourceIdShort: String? = null,
-    val bounds: NodeBounds = NodeBounds(0, 0, 0, 0)
+    val bounds: NodeBounds = NodeBounds(0, 0, 0, 0),
+    val isEnabled: Boolean = true,
+    val isSelected: Boolean = false,
+    val isFocused: Boolean = false,
+    val isCheckable: Boolean = false,
+    val isPassword: Boolean = false,
+    val isHeading: Boolean = false,
+    val stateDescription: String? = null,
+    val depth: Int = 0,
+    val parentNodeId: String? = null,
+    val labelFromResourceId: Boolean = false
 ) {
+    val isInteractive: Boolean
+        get() = isClickable || isEditable || isScrollable || isCheckable
+
     fun toCompactLine(): String {
         val flags = buildList {
-            if (isEditable) add("input")
-            else if (isClickable) add("button")
-            if (isScrollable) add("scroll")
-            if (isChecked) add("checked")
+            when {
+                isEditable -> add("input")
+                role != "text" -> add(role)
+                isClickable -> add("button")
+            }
+            if (isScrollable && role != "scrollable") add("scroll")
+            if (isCheckable || role == "switch" || role == "checkbox" || role == "toggle") {
+                add(if (isChecked) "checked" else "unchecked")
+            } else if (isChecked) {
+                add("checked")
+            }
+            if (isSelected) add("selected")
+            if (isFocused) add("focused")
+            if (!isEnabled) add("disabled")
+            if (isHeading) add("heading")
+            stateDescription?.takeIf { it.isNotBlank() && !isPassword }?.let { add("state=${it.take(20)}") }
         }.joinToString(",")
         return if (flags.isNotBlank()) "[$index] $label ($flags)" else "[$index] $label"
     }
@@ -141,48 +232,121 @@ data class SkydivingScreenSummary(
     val totalVisibleNodes: Int = 0,
     val isPermissionPrompt: Boolean = false,
     val isDialogOverlay: Boolean = false,
-    val capturedAtMs: Long = System.currentTimeMillis()
+    val capturedAtMs: Long = System.currentTimeMillis(),
+    val windowTitle: String? = null,
+    val observationStatus: SkydivingObservationStatus = SkydivingObservationStatus.OBSERVED,
+    val observationSource: SkydivingObservationSource = SkydivingObservationSource.ACCESSIBILITY_LIVE,
+    val completeness: Float = 1.0f,
+    val screenKind: SkydivingScreenKind = SkydivingScreenKind.NORMAL,
+    val isLoading: Boolean = false,
+    val isEmpty: Boolean = false,
+    val isError: Boolean = false,
+    val isSensitive: Boolean = false,
+    val isTruncated: Boolean = false,
+    val isStale: Boolean = false,
+    val screenChangeSequence: Long = 0L,
+    val changedFromPrevious: Boolean = false,
+    val statusDetail: String = ""
 ) {
+    val confidenceLabel: String
+        get() = when {
+            isStale -> "stale"
+            observationStatus == SkydivingObservationStatus.OBSERVED && completeness >= 0.8f -> "high"
+            observationStatus == SkydivingObservationStatus.PARTIAL || completeness >= 0.45f -> "partial"
+            else -> "low"
+        }
+
     fun fingerprint(): String = buildString {
         append(packageName)
         append('|')
         append(activityName.orEmpty())
         append('|')
-        elements.take(18).forEach {
-            append(it.label.take(24))
+        append(windowTitle.orEmpty())
+        append('|')
+        append(isPermissionPrompt)
+        append('|')
+        append(isDialogOverlay)
+        append('|')
+        append(totalVisibleNodes)
+        append('|')
+        elements.take(36).forEach {
+            append(it.role)
+            append(':')
+            append(it.label.take(28))
+            append(':')
+            append(it.isEnabled)
             append(':')
             append(it.isChecked)
+            append(':')
+            append(it.isSelected)
+            append(':')
+            append(it.isFocused)
+            append(':')
+            append(it.stateDescription?.take(16).orEmpty())
+            append(':')
+            append(it.bounds.top / 24)
             append(';')
         }
     }
 
     fun toPromptContext(maxElements: Int = 28): String = buildString {
-        appendLine("Current app: $packageName${activityName?.let { " ($it)" }.orEmpty()}")
+        val contextTitle = listOfNotNull(
+            packageName.ifBlank { null },
+            activityName?.substringAfterLast('.')?.takeIf { it.isNotBlank() },
+            windowTitle?.takeIf { it.isNotBlank() }
+        ).joinToString(" / ")
+        appendLine("Current app: ${contextTitle.ifBlank { "unknown" }}")
+        appendLine("Observation: ${observationStatus.label} (source=${observationSource.label}, confidence=$confidenceLabel, completeness=${(completeness * 100).toInt()}%)")
+        if (isStale) appendLine("Warning: Observation is stale and should be refreshed before acting.")
+        if (isTruncated) appendLine("Notice: UI tree was truncated due to depth/size limits.")
         if (isPermissionPrompt) appendLine("Notice: System permission dialog is on screen.")
         if (isDialogOverlay) appendLine("Notice: Modal dialog overlay is visible.")
+        if (isLoading) appendLine("Notice: Loading or transition indicator is visible.")
+        if (isEmpty) appendLine("Notice: Screen appears empty.")
+        if (isError) appendLine("Notice: Error message or retry state detected.")
+        if (isSensitive) appendLine("Notice: Sensitive content redacted for privacy.")
         if (elements.isEmpty()) {
-            appendLine("Visible interactive elements: none detected (screen may be locked, empty, or FLAG_SECURE).")
+            appendLine("Visible elements: none detected (screen may be locked, empty, transitioning, or FLAG_SECURE).")
         } else {
-            appendLine("Visible elements (${elements.size} of $totalVisibleNodes nodes):")
-            elements.take(maxElements).forEach { appendLine(it.toCompactLine()) }
+            appendLine("Visible elements (${elements.size} summarized of $totalVisibleNodes visible nodes):")
+            elements.take(maxElements).forEach { elem ->
+                val safeLine = if (elem.isPassword) "[${elem.index}] [REDACTED] (input)" else elem.toCompactLine()
+                appendLine(safeLine)
+            }
         }
     }
 
     fun spokenSummary(maxItems: Int = 6): String {
-        if (elements.isEmpty()) {
-            return "I don't see readable items on the current screen."
+        if (isStale) {
+            return "My last screen snapshot is out of date. Please refresh or try again."
         }
-        val appLabel = packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
+        if (elements.isEmpty()) {
+            return when {
+                isLoading -> "The screen appears to be loading right now."
+                else -> "I don't see readable items on the current screen."
+            }
+        }
+        val appLabel = windowTitle?.takeIf { it.isNotBlank() }
+            ?: packageName.substringAfterLast('.').replaceFirstChar { it.uppercase() }
         val highlights = elements
-            .filter { it.label.isNotBlank() && it.label.length <= 42 }
+            .filter { !it.isPassword && !it.label.contains("[REDACTED") && it.label.isNotBlank() && it.label.length <= 42 }
             .distinctBy { it.label.lowercase() }
             .take(maxItems)
             .joinToString(", ") { it.label }
-        return if (highlights.isBlank()) {
-            "I see $appLabel open with $totalVisibleNodes elements."
+        val notices = buildList {
+            if (isPermissionPrompt) add("A permission prompt is open.")
+            else if (isDialogOverlay) add("A dialog is open.")
+            if (isLoading) add("It looks like it's still loading.")
+            if (isError) add("An error notice is visible.")
+            if (isSensitive) add("Sensitive fields were hidden.")
+            if (observationStatus == SkydivingObservationStatus.PARTIAL) add("Only part of the screen could be read.")
+        }.joinToString(" ")
+        val base = if (highlights.isBlank()) {
+            "I see $appLabel open with $totalVisibleNodes visible elements."
         } else {
             "You are in $appLabel. Visible items include: $highlights."
         }
+        return if (notices.isBlank()) base else "$base $notices"
     }
 }
 
@@ -215,9 +379,24 @@ sealed interface SkydivingActionPlan {
         val targetQuery: String? = null,
         val targetIndex: Int? = null,
         val resolvedNodeId: String? = null,
+        val roleHint: String? = null,
+        val ordinalInRole: Boolean = false,
         override val actionLabel: String = targetQuery?.let { "Tap \"$it\"" } ?: "Tap item ${targetIndex ?: ""}".trim(),
         override val isConsequential: Boolean = false,
         override val authorizationReason: String? = null
+    ) : SkydivingActionPlan
+
+    data class ToggleElement(
+        val targetQuery: String? = null,
+        val targetIndex: Int? = null,
+        val desiredChecked: Boolean,
+        override val actionLabel: String = "${if (desiredChecked) "Turn on" else "Turn off"} ${targetQuery ?: "setting"}"
+    ) : SkydivingActionPlan
+
+    data class FindElement(
+        val targetQuery: String,
+        val roleHint: String? = null,
+        override val actionLabel: String = "Find \"$targetQuery\""
     ) : SkydivingActionPlan
 
     data class TypeText(
@@ -295,7 +474,9 @@ data class SkydivingCommandOutcome(
     val verificationStatus: SkydivingVerificationStatus,
     val screenChanged: Boolean = false,
     val afterScreen: SkydivingScreenSummary? = null,
-    val executedActionLabel: String? = null
+    val executedActionLabel: String? = null,
+    val screenDiff: SkydivingScreenDiff? = null,
+    val observationStatus: SkydivingObservationStatus? = null
 )
 
 /**
@@ -331,6 +512,8 @@ data class SkydivingUiState(
     val verificationStatus: SkydivingVerificationStatus = SkydivingVerificationStatus.NOT_APPLICABLE,
     val capabilities: SkydivingCapabilityStatus = SkydivingCapabilityStatus(),
     val currentScreen: SkydivingScreenSummary? = null,
+    val observationStatus: SkydivingObservationStatus = SkydivingObservationStatus.ACCESSIBILITY_UNAVAILABLE,
+    val observationMessage: String = "No screen observed yet.",
     val pendingAuthorization: SkydivingPendingAuthorization? = null,
     val blockerMessage: String? = null,
     val turns: List<SkydivingTurnRecord> = emptyList(),

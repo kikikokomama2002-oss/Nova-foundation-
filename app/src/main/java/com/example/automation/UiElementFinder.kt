@@ -93,6 +93,7 @@ object UiElementFinder {
                 val t = node.text.orEmpty()
                 val d = node.contentDescription.orEmpty()
                 val h = node.hintText.orEmpty()
+                val s = node.stateDescription.orEmpty()
                 when {
                     t.contains(selector.containsText, ignoreCase = true) -> {
                         score += 0.38
@@ -105,6 +106,10 @@ object UiElementFinder {
                     h.contains(selector.containsText, ignoreCase = true) -> {
                         score += 0.33
                         reasons.add("contains_hint")
+                    }
+                    s.contains(selector.containsText, ignoreCase = true) -> {
+                        score += 0.28
+                        reasons.add("contains_state")
                     }
                     else -> return@mapNotNull null
                 }

@@ -372,7 +372,10 @@ class NovaAppContainer(context: Context) {
     val skydivingScreenObserver: com.example.skydiving.SkydivingScreenObserver =
         com.example.skydiving.SkydivingScreenObserver(
             bridge = accessibilityUiAutomationBridge,
-            ownPackageName = appContext.packageName
+            ownPackageName = appContext.packageName,
+            screenChangeSequenceProvider = {
+                com.example.automation.NovaAccessibilityService.currentScreenChangeSequence()
+            }
         )
     val skydivingCommandEngine: com.example.skydiving.SkydivingCommandEngine =
         com.example.skydiving.SkydivingCommandEngine(
@@ -407,7 +410,12 @@ class NovaAppContainer(context: Context) {
                 )
             },
             speechRateProvider = { preferencesRepository.preferencesFlow.first().voiceSettings.ttsSpeechRate },
-            languageCodeProvider = { preferencesRepository.preferencesFlow.first().voiceSettings.languageCode }
+            languageCodeProvider = { preferencesRepository.preferencesFlow.first().voiceSettings.languageCode },
+            screenChangeSequenceFlow = com.example.automation.NovaAccessibilityService.screenChangeFlow.let { flow ->
+                kotlinx.coroutines.flow.flow {
+                    flow.collect { emit(it.sequence) }
+                }
+            }
         ).also { manager ->
             manager.onStartOverlayRequested = {
                 com.example.skydiving.SkydivingOverlayService.start(appContext)

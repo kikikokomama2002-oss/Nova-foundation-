@@ -44,6 +44,9 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
     private var lastActivityName: String? = null
 
     @Volatile
+    private var lastPackageName: String? = null
+
+    @Volatile
     override var lastActionError: String? = null
         private set
 
@@ -56,9 +59,24 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            event.className?.toString()?.takeIf { it.isNotBlank() }?.let {
-                lastActivityName = it
+        val pkg = event.packageName?.toString()?.takeIf { it.isNotBlank() }
+        val cls = event.className?.toString()?.takeIf { it.isNotBlank() }
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                if (pkg != null && pkg != lastPackageName) {
+                    lastPackageName = pkg
+                    lastActivityName = cls
+                } else if (cls != null) {
+                    lastActivityName = cls
+                }
+                emitScreenChange(event.eventType, pkg ?: lastPackageName, cls ?: lastActivityName)
+            }
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_FOCUSED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                emitScreenChange(event.eventType, pkg ?: lastPackageName, cls ?: lastActivityName)
             }
         }
     }
@@ -101,14 +119,15 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
         get() = "NovaAccessibilityService (Live Android Accessibility)"
 
     override suspend fun captureScreen(): UiScreenSnapshot? {
-        val root = resolveActiveRoot() ?: run {
+        val rootInfo = resolveActiveRootWithMeta() ?: run {
             lastActionError = "No active window node tree available (screen may be locked, protected by FLAG_SECURE, or transitioning)."
             return null
         }
-
+        val root = rootInfo.root
         val gen = snapshotCounter.incrementAndGet()
         val collected = LinkedHashMap<String, AccessibilityNodeInfo>()
         var counter = 0
+        var truncated = false
 
         fun hasAction(info: AccessibilityNodeInfo, actionId: Int): Boolean =
             runCatching { info.actionList.any { it.id == actionId } }.getOrDefault(false)
@@ -117,6 +136,7 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
             info: AccessibilityNodeInfo,
             pkg: String,
             parentClickable: Boolean,
+            parentId: String?,
             depth: Int
         ): AccessibleNode {
             val id = "g${gen}_n${counter++}"
@@ -133,21 +153,39 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
             } else {
                 false
             }
-            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val isPassword = info.isPassword
+            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isPassword) {
                 runCatching { info.hintText?.toString() }.getOrNull()
             } else {
                 null
             }
+            val stateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !isPassword) {
+                runCatching { info.stateDescription?.toString() }.getOrNull()
+            } else {
+                null
+            }
+            val isHeading = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { info.isHeading }.getOrDefault(false)
+            } else {
+                false
+            }
             val nextParentClickable = parentClickable || ((nodeClickable || canClick) && info.isEnabled)
-            val children = if (depth < MAX_TREE_DEPTH) {
+            val childCount = info.childCount
+            val children = if (depth < MAX_TREE_DEPTH && counter < MAX_TOTAL_NODES) {
+                if (childCount > MAX_CHILDREN_PER_NODE) truncated = true
                 buildList {
-                    val count = info.childCount.coerceAtMost(MAX_CHILDREN_PER_NODE)
+                    val count = childCount.coerceAtMost(MAX_CHILDREN_PER_NODE)
                     for (i in 0 until count) {
+                        if (counter >= MAX_TOTAL_NODES) {
+                            truncated = true
+                            break
+                        }
                         val child = runCatching { info.getChild(i) }.getOrNull() ?: continue
-                        add(convert(child, pkg, nextParentClickable, depth + 1))
+                        add(convert(child, pkg, nextParentClickable, id, depth + 1))
                     }
                 }
             } else {
+                if (childCount > 0) truncated = true
                 emptyList()
             }
             return AccessibleNode(
@@ -155,8 +193,8 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
                 packageName = info.packageName?.toString() ?: pkg,
                 className = info.className?.toString().orEmpty(),
                 viewIdResourceName = info.viewIdResourceName,
-                text = if (info.isPassword) "[REDACTED_PASSWORD]" else info.text?.toString(),
-                contentDescription = if (info.isPassword) "[REDACTED_PASSWORD]" else info.contentDescription?.toString(),
+                text = if (isPassword) "[REDACTED_PASSWORD]" else info.text?.toString(),
+                contentDescription = if (isPassword) "[REDACTED_PASSWORD]" else info.contentDescription?.toString(),
                 bounds = NodeBounds(rect.left, rect.top, rect.right, rect.bottom),
                 isClickable = nodeClickable,
                 isEditable = info.isEditable,
@@ -172,15 +210,27 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
                 supportsScrollForward = canScrollFwd,
                 supportsScrollBackward = canScrollBack,
                 supportsImeEnter = canImeEnter,
-                children = children
+                children = children,
+                isSelected = info.isSelected,
+                isCheckable = info.isCheckable,
+                isPassword = isPassword,
+                isHeading = isHeading,
+                stateDescription = stateDesc,
+                depth = depth,
+                parentNodeId = parentId
             )
         }
 
         val rootPkg = root.packageName?.toString().orEmpty()
+        val activityForPkg = if (rootPkg.isNotBlank() && rootPkg == lastPackageName) lastActivityName else null
         val snapshot = UiScreenSnapshot(
             packageName = rootPkg,
-            activityName = lastActivityName,
-            root = convert(root, rootPkg, parentClickable = false, depth = 0)
+            activityName = activityForPkg,
+            root = convert(root, rootPkg, parentClickable = false, parentId = null, depth = 0),
+            windowTitle = rootInfo.windowTitle,
+            windowType = rootInfo.windowType,
+            isTruncated = truncated,
+            changeSequence = screenChangeSeq.get()
         )
         synchronized(nodeRegistry) {
             nodeRegistry.clear()
@@ -375,21 +425,71 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
         return outcome
     }
 
-    private fun resolveActiveRoot(): AccessibilityNodeInfo? {
+    private data class ResolvedRoot(
+        val root: AccessibilityNodeInfo,
+        val windowTitle: String?,
+        val windowType: String?
+    )
+
+    private fun resolveActiveRootWithMeta(): ResolvedRoot? {
+        val interactiveWindows = runCatching { windows }.getOrNull().orEmpty()
+        val activeWindow = interactiveWindows.firstOrNull { it.isActive }
         val active = runCatching { rootInActiveWindow }.getOrNull()
         if (active != null && active.packageName?.toString()?.isNotBlank() == true) {
-            return active
+            val matchingWindow = activeWindow?.takeIf {
+                runCatching { it.root?.packageName?.toString() == active.packageName?.toString() }.getOrDefault(false)
+            }
+            val title = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                runCatching { matchingWindow?.title?.toString() }.getOrNull()
+            } else null
+            return ResolvedRoot(
+                root = active,
+                windowTitle = title,
+                windowType = matchingWindow?.type?.let { windowTypeLabel(it) } ?: "APPLICATION"
+            )
         }
-        val interactiveWindows = runCatching { windows }.getOrNull().orEmpty()
-        val focusedApp = interactiveWindows
+        val focusedAppWindow = interactiveWindows
             .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
             .sortedWith(
                 compareByDescending<AccessibilityWindowInfo> { it.isActive }
                     .thenByDescending { it.isFocused }
                     .thenByDescending { it.layer }
             )
-            .firstNotNullOfOrNull { runCatching { it.root }.getOrNull() }
-        return focusedApp ?: active
+            .firstNotNullOfOrNull { win ->
+                val winRoot = runCatching { win.root }.getOrNull() ?: return@firstNotNullOfOrNull null
+                val title = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    runCatching { win.title?.toString() }.getOrNull()
+                } else null
+                ResolvedRoot(winRoot, title, windowTypeLabel(win.type))
+            }
+        return focusedAppWindow ?: active?.let { ResolvedRoot(it, null, "UNKNOWN") }
+    }
+
+    private fun windowTypeLabel(type: Int): String = when (type) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> "APPLICATION"
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "INPUT_METHOD"
+        AccessibilityWindowInfo.TYPE_SYSTEM -> "SYSTEM"
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "ACCESSIBILITY_OVERLAY"
+        else -> "TYPE_$type"
+    }
+
+    private fun emitScreenChange(eventType: Int, packageName: String?, className: String?) {
+        val now = System.currentTimeMillis()
+        val lastMs = lastScreenSignalMs.get()
+        // Coalesce burst content-changed events inside 80ms to avoid excessive invalidations,
+        // while always emitting window state changes immediately.
+        if (eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && (now - lastMs) < EVENT_COALESCE_MS) {
+            return
+        }
+        lastScreenSignalMs.set(now)
+        val seq = screenChangeSeq.incrementAndGet()
+        _screenChangeFlow.value = ScreenChangeSignal(
+            sequence = seq,
+            packageName = packageName,
+            className = className,
+            eventType = eventType,
+            timestampMs = now
+        )
     }
 
     private fun resolveFreshNode(nodeId: String): AccessibilityNodeInfo? {
@@ -452,17 +552,33 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
         TEMPORARILY_DISCONNECTED
     }
 
+    data class ScreenChangeSignal(
+        val sequence: Long = 0L,
+        val packageName: String? = null,
+        val className: String? = null,
+        val eventType: Int = 0,
+        val timestampMs: Long = 0L
+    )
+
     companion object {
         private const val MAX_TREE_DEPTH = 30
         private const val MAX_CHILDREN_PER_NODE = 60
+        private const val MAX_TOTAL_NODES = 650
         private const val MAX_PARENT_HOPS = 10
         private const val GESTURE_TIMEOUT_MS = 1_500L
+        private const val EVENT_COALESCE_MS = 80L
         const val DEFAULT_BINDER_POLL_ATTEMPTS = 3
         const val DEFAULT_BINDER_POLL_DELAY_MS = 250L
 
         private val activeRef = AtomicReference<NovaAccessibilityService?>(null)
+        private val screenChangeSeq = AtomicLong(0L)
+        private val lastScreenSignalMs = AtomicLong(0L)
+        private val _screenChangeFlow = MutableStateFlow(ScreenChangeSignal())
+        val screenChangeFlow: StateFlow<ScreenChangeSignal> = _screenChangeFlow.asStateFlow()
         private val _connectionStateFlow = MutableStateFlow(AccessibilityConnectionState.UNKNOWN)
         val connectionStateFlow: StateFlow<AccessibilityConnectionState> = _connectionStateFlow.asStateFlow()
+
+        fun currentScreenChangeSequence(): Long = screenChangeSeq.get()
 
         fun activeInstance(): NovaAccessibilityService? = activeRef.get()
 
