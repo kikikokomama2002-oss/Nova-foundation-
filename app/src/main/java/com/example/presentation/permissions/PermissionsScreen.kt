@@ -186,15 +186,23 @@ fun PermissionsScreenContent(
         ) {
             item {
                 val a11yState = state.permissions.firstOrNull { it.type == PermissionType.ACCESSIBILITY }
-                val a11yRegistered = a11yState != null && a11yState.status != PermissionStatus.RESTRICTED_BY_POLICY
-                val bannerText = if (a11yRegistered) {
-                    "Personal sideloaded build: NovaAccessibilityService is registered (disabled until enabled in Android Accessibility Settings). NotificationListenerService, QUERY_ALL_PACKAGES, and MANAGE_EXTERNAL_STORAGE remain omitted. All statuses below reflect live Android system checks."
-                } else {
-                    "AccessibilityService is not registered in this installed APK. NotificationListenerService, QUERY_ALL_PACKAGES, and MANAGE_EXTERNAL_STORAGE are also omitted. All statuses below reflect live Android system checks."
+                val bannerText = when (a11yState?.status) {
+                    PermissionStatus.GRANTED ->
+                        "Personal sideloaded build: NovaAccessibilityService is enabled and live-connected. NotificationListenerService, QUERY_ALL_PACKAGES, and MANAGE_EXTERNAL_STORAGE remain omitted. All statuses below reflect live Android system checks."
+                    PermissionStatus.NOT_CONFIGURED ->
+                        "Personal sideloaded build: NovaAccessibilityService is already enabled in Settings, awaiting live binder connection (not a missing permission). NotificationListenerService, QUERY_ALL_PACKAGES, and MANAGE_EXTERNAL_STORAGE remain omitted."
+                    PermissionStatus.RESTRICTED_BY_POLICY, null ->
+                        "AccessibilityService is not registered in this installed APK. NotificationListenerService, QUERY_ALL_PACKAGES, and MANAGE_EXTERNAL_STORAGE are also omitted. All statuses below reflect live Android system checks."
+                    else ->
+                        "Personal sideloaded build: NovaAccessibilityService is registered (disabled until enabled in Android Accessibility Settings). NotificationListenerService, QUERY_ALL_PACKAGES, and MANAGE_EXTERNAL_STORAGE remain omitted. All statuses below reflect live Android system checks."
                 }
                 PhaseNoticeBanner(
                     text = bannerText,
-                    tone = StatusTone.ACCENT
+                    tone = when (a11yState?.status) {
+                        PermissionStatus.GRANTED -> StatusTone.SUCCESS
+                        PermissionStatus.NOT_CONFIGURED -> StatusTone.WARNING
+                        else -> StatusTone.ACCENT
+                    }
                 )
             }
 

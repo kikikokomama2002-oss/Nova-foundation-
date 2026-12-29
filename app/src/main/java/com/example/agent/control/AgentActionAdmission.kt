@@ -104,7 +104,7 @@ class AgentActionAdmission(
         }
 
         // 5. Device capability negotiation
-        val capAssessment = ctx.capabilities?.assessmentForTool(proposal.toolId)
+        val capAssessment = ctx.capabilities?.assessmentForTool(proposal.toolId, proposal.arguments)
         if (capAssessment != null && capAssessment.backendExecutable) {
             ctx.ledger.clearPermissionBlocker(capAssessment.capabilityId)
         } else if (capAssessment != null && !capAssessment.backendExecutable) {
@@ -124,6 +124,7 @@ class AgentActionAdmission(
                     metadata = buildMap {
                         put("capability_id", capAssessment.capabilityId)
                         put("capability_state", capAssessment.state.name)
+                        put("is_service_connection", (capAssessment.state == RuntimeCapabilityState.NEEDS_SERVICE_CONNECTION).toString())
                         put("repeated_permission_request", (!newlyBlocked).toString())
                         capAssessment.missingRequirement?.let { put("missing_requirement", it) }
                         capAssessment.setupAction?.let { put("setup_action", it) }

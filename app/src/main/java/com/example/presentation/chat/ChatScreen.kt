@@ -645,7 +645,8 @@ fun ChatToolActionCard(
     onDeny: () -> Unit
 ) {
     val tone = when (action.state) {
-        ChatToolActionState.AWAITING_APPROVAL -> StatusTone.WARNING
+        ChatToolActionState.AWAITING_APPROVAL,
+        ChatToolActionState.NEEDS_USER_ACTION -> StatusTone.WARNING
         ChatToolActionState.RUNNING -> StatusTone.ACCENT
         ChatToolActionState.SUCCEEDED -> StatusTone.SUCCESS
         ChatToolActionState.FAILED -> StatusTone.ERROR
@@ -653,6 +654,7 @@ fun ChatToolActionCard(
     }
     val statusLabel = when (action.state) {
         ChatToolActionState.AWAITING_APPROVAL -> "Approval Needed"
+        ChatToolActionState.NEEDS_USER_ACTION -> "Action Needed"
         ChatToolActionState.RUNNING -> "Running"
         ChatToolActionState.SUCCEEDED -> "Completed"
         ChatToolActionState.FAILED -> "Failed"
@@ -672,7 +674,8 @@ fun ChatToolActionCard(
                 else "chat_tool_result_card"
             ),
         borderColor = when (action.state) {
-            ChatToolActionState.AWAITING_APPROVAL -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)
+            ChatToolActionState.AWAITING_APPROVAL,
+            ChatToolActionState.NEEDS_USER_ACTION -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)
             ChatToolActionState.FAILED -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
             else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
         }

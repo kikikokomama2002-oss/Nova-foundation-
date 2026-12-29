@@ -74,11 +74,8 @@ object AgentResponseSynthesizer {
         }
         val stopReason = run.stopReason?.takeIf { it.isNotBlank() }
 
-        // Single-step clean direct result with all actual values preserved when truly completed
+        // Single-step clean direct result with all actual values preserved ONLY when truly completed
         if (terminalState == AgentTaskState.COMPLETED && completed.size == 1 && failed.isEmpty() && remaining.isEmpty()) {
-            return formatSingleStepResult(completed.first())
-        }
-        if (completed.size == 1 && failed.isEmpty() && remaining.isEmpty() && stopReason == null) {
             return formatSingleStepResult(completed.first())
         }
 
@@ -100,7 +97,7 @@ object AgentResponseSynthesizer {
 
                 if (unverified.isNotEmpty()) {
                     if (isNotEmpty()) appendLine()
-                    if (verified.isNotEmpty() || failed.isNotEmpty() || remaining.isNotEmpty()) {
+                    if (verified.isNotEmpty() || failed.isNotEmpty() || remaining.isNotEmpty() || terminalState != AgentTaskState.COMPLETED) {
                         appendLine("Handoff / awaiting confirmation:")
                     }
                     unverified.forEach { appendLine(formatSingleStepResult(it)) }
@@ -111,10 +108,13 @@ object AgentResponseSynthesizer {
                 if (isNotEmpty()) appendLine()
                 appendLine("Failed / blocked:")
                 failed.forEach { step ->
-                    val statusLabel = when (step.verificationStatus) {
-                        AgentVerificationStatus.WAITING_FOR_PERMISSION -> "Permission required"
-                        AgentVerificationStatus.UNSUPPORTED -> "Unsupported"
-                        AgentVerificationStatus.CANCELLED -> "Cancelled"
+                    val blockerType = step.resultEvidence["cp_blocker_type"]
+                    val statusLabel = when {
+                        blockerType == "SERVICE_CONNECTION_DISCONNECTED" -> "Service disconnected"
+                        blockerType == "REPEATED_PERMISSION_BLOCKER" -> "Blocked (not re-requested)"
+                        step.verificationStatus == AgentVerificationStatus.WAITING_FOR_PERMISSION -> "Permission required"
+                        step.verificationStatus == AgentVerificationStatus.UNSUPPORTED -> "Unsupported"
+                        step.verificationStatus == AgentVerificationStatus.CANCELLED -> "Cancelled"
                         else -> "Failed"
                     }
                     val reason = step.errorDetail ?: step.errorCategory?.label ?: "Execution failed"
@@ -163,15 +163,20 @@ object AgentResponseSynthesizer {
         val isBudget = combined.contains("budget") || combined.contains("token") ||
             combined.contains("maximum ai requests") || combined.contains("maximum execution iterations") ||
             combined.contains("maximum task duration") || combined.contains("estimated usage cost")
-        val isA11yDisconnected = combined.contains("binder") ||
-            (combined.contains("accessibility") && combined.contains("not connected"))
+        val isA11yDisconnected = failed.any { it.resultEvidence["cp_blocker_type"] == "SERVICE_CONNECTION_DISCONNECTED" } ||
+            combined.contains("binder") ||
+            (combined.contains("accessibility") && (combined.contains("not connected") || combined.contains("disconnected")))
+        val isRepeatedBlocker = failed.any { it.resultEvidence["cp_blocker_type"] == "REPEATED_PERMISSION_BLOCKER" } ||
+            combined.contains("already requested once")
         val isShizuku = combined.contains("shizuku")
 
         return when {
             isA11yDisconnected ->
-                "Open Android Settings → Accessibility, toggle \"NOVA UI Automation\" off and back on, then resume the task."
+                "\"NOVA UI Automation\" is already enabled in Settings, but Android's service binder did not connect (this is not a missing permission). Open Android Settings → Accessibility, toggle it off and back on, and run a new check instead of repeating retries."
+            isRepeatedBlocker ->
+                "NOVA stopped instead of re-requesting the same unavailable permission. Grant it manually in Permissions / Android Settings before starting a new attempt."
             isShizuku ->
-                "Start and authorize Shizuku in Permissions / Shizuku settings, then resume the task."
+                "Start and authorize Shizuku in Permissions / Shizuku settings, then try again."
             hasPermissionBlocker ->
                 "Grant the required permission in Permissions or Android Settings, then tap Resume to continue from the blocked step."
             isBudget ->

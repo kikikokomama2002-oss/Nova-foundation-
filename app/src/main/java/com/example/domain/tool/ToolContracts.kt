@@ -33,6 +33,7 @@ sealed interface ToolValidationResult {
 interface ToolPermissionManager {
     fun checkMissingPermissions(definition: ToolDefinition): List<String>
     fun isPermissionGranted(permissionId: String): Boolean
+    fun isAwaitingServiceConnection(permissionId: String): Boolean = false
     fun getCapabilityNote(permissionId: String): String?
 }
 

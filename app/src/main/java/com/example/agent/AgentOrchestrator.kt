@@ -213,7 +213,15 @@ class AgentOrchestrator(
                                 maxDurationMs = limits.maxDurationMs
                             )
                         }
-                        val needsApproval = plan.steps.any { it.requiresApproval }
+                        val hasReadyApprovalStep = plan.steps.any { step ->
+                            step.requiresApproval && step.dependsOn.isEmpty()
+                        }
+                        val hasUnreadyTemplatedApproval = plan.steps.any { step ->
+                            step.requiresApproval && step.dependsOn.isNotEmpty() &&
+                                step.arguments.values.any { it.contains("{{") }
+                        }
+                        val needsApproval = hasReadyApprovalStep ||
+                            (plan.steps.any { it.requiresApproval } && !hasUnreadyTemplatedApproval)
                         val readyState = if (needsApproval) AgentTaskState.WAITING_FOR_APPROVAL else AgentTaskState.PLAN_READY
                         val stopReason = if (needsApproval) "Review and approve sensitive step(s) before running." else null
                         run = run.copy(
@@ -292,20 +300,35 @@ class AgentOrchestrator(
             return run
         }
 
-        val fingerprint = toolExecutionEngineRef?.canonicalApprovalFingerprint(step.toolId, step.arguments)
-            ?: ToolExecutionEngine.approvalFingerprint(step.toolId, step.arguments)
-        val actionKind = com.example.agent.control.ControlPlaneProposal.inferActionKind(step.toolId, step.arguments)
-        val targetIdentity = step.arguments["target_app"]
-            ?: step.arguments["target_package"]
-            ?: step.arguments["contact"]
-            ?: step.arguments["target"]
+        val completedSteps = steps.filter { it.status == AgentStepStatus.COMPLETED }
+        val resolvedArgs = AgentExecutionLoop.resolveArgumentTemplates(step.arguments, completedSteps)
+        val unresolvedTemplates = resolvedArgs.values.filter { Regex("""\{\{\s*[a-zA-Z0-9_]+\s*\}\}""").containsMatchIn(it) }
+        if (unresolvedTemplates.isNotEmpty() && step.dependsOn.any { depId -> completedSteps.none { it.stepId == depId } }) {
+            val reason = "Step \"${step.description}\" still depends on earlier step output before its final parameters can be reviewed. Run prerequisites first."
+            logEvent(runId, "APPROVAL_DEFERRED_TEMPLATES", reason, step.toolId)
+            val updated = run.copy(
+                state = AgentTaskState.PLAN_READY,
+                stopReason = reason,
+                updatedAt = System.currentTimeMillis()
+            )
+            agentRepository.upsertRun(updated)
+            return resumeRun(runId, config, apiKey, privacyRedactLogs)
+        }
+
+        val fingerprint = toolExecutionEngineRef?.canonicalApprovalFingerprint(step.toolId, resolvedArgs)
+            ?: ToolExecutionEngine.approvalFingerprint(step.toolId, resolvedArgs)
+        val actionKind = com.example.agent.control.ControlPlaneProposal.inferActionKind(step.toolId, resolvedArgs)
+        val targetIdentity = resolvedArgs["target_app"]
+            ?: resolvedArgs["target_package"]
+            ?: resolvedArgs["contact"]
+            ?: resolvedArgs["target"]
             ?: step.toolId
         val grant = controlPlaneController?.journalRepository?.recordApprovalGrant(
             taskId = runId,
             stepId = stepId,
             scope = "STEP_EXPLICIT_APPROVAL",
             canonicalFingerprint = fingerprint,
-            resolvedArgsSummary = step.arguments.entries.sortedBy { it.key }
+            resolvedArgsSummary = resolvedArgs.entries.sortedBy { it.key }
                 .joinToString(", ") { "${it.key}=${SecretRedactor.redact(it.value).take(60)}" },
             targetIdentity = targetIdentity,
             actionKind = actionKind,
@@ -319,6 +342,7 @@ class AgentOrchestrator(
         }
         agentRepository.upsertStep(
             step.copy(
+                arguments = resolvedArgs,
                 approvalStatus = AgentApprovalStatus.APPROVED,
                 status = AgentStepStatus.PENDING,
                 resultEvidence = step.resultEvidence + extraEvidence,
@@ -394,27 +418,111 @@ class AgentOrchestrator(
             return paused
         }
 
-        // Reset only permission-blocked steps so a newly granted permission allows resuming
-        // without replaying already completed steps.
+        // Re-check live capability/permission state before resetting any permission-blocked step
+        // so resuming while still missing or disconnected never loops indefinitely.
         val currentSteps = agentRepository.getSteps(runId)
         val blockedSteps = currentSteps.filter {
             it.status == AgentStepStatus.FAILED &&
                 it.verificationStatus == AgentVerificationStatus.WAITING_FOR_PERMISSION
         }
         if (blockedSteps.isNotEmpty()) {
-            blockedSteps.forEach { step ->
-                agentRepository.upsertStep(
-                    step.copy(
-                        status = AgentStepStatus.PENDING,
-                        errorCategory = null,
-                        errorDetail = null,
-                        verificationStatus = AgentVerificationStatus.UNVERIFIED,
-                        finishedAt = null
+            val stillBlocked = mutableListOf<Pair<AgentPlanStep, com.example.agent.control.CapabilityAssessment?>>()
+            var disconnectedBlockerDetected = false
+            val capsSnapshot = controlPlaneController?.assessCapabilities()
+            val permSnapshot = runCatching { permissionRepository?.checkAllPermissions().orEmpty() }
+                .getOrDefault(emptyList())
+                .associateBy { it.type.id }
+
+            for (step in blockedSteps) {
+                val capAssessment = capsSnapshot?.assessmentForTool(step.toolId, step.arguments)
+                val isExecutable = when {
+                    capAssessment != null -> {
+                        if (capAssessment.backendExecutable) {
+                            true
+                        } else if (capAssessment.state == com.example.agent.control.RuntimeCapabilityState.NEEDS_SERVICE_CONNECTION) {
+                            val recovered = controlPlaneController?.tryRecoverCapability(capAssessment.capabilityId) == true
+                            if (!recovered) {
+                                disconnectedBlockerDetected = true
+                            }
+                            recovered
+                        } else {
+                            false
+                        }
+                    }
+                    else -> {
+                        val requiredIds = toolExecutionEngineRef?.findTool(step.toolId)?.requiredPermissionIds.orEmpty()
+                            .filter { it != "package_visibility" }
+                        if (requiredIds.isEmpty()) true
+                        else requiredIds.all { id ->
+                            permSnapshot[id]?.status == com.example.domain.model.PermissionStatus.GRANTED
+                        }
+                    }
+                }
+                if (isExecutable) {
+                    agentRepository.upsertStep(
+                        step.copy(
+                            status = AgentStepStatus.PENDING,
+                            errorCategory = null,
+                            errorDetail = null,
+                            verificationStatus = AgentVerificationStatus.UNVERIFIED,
+                            finishedAt = null
+                        )
                     )
-                )
+                } else {
+                    stillBlocked += step to capAssessment
+                }
             }
+
+            if (stillBlocked.isNotEmpty()) {
+                val (firstStep, firstCap) = stillBlocked.first()
+                val stopReason = if (disconnectedBlockerDetected) {
+                    val detail = firstCap?.summary ?: firstStep.errorDetail
+                        ?: "Required service is enabled in Settings, but its binder is still disconnected."
+                    "Stopped without retrying: $detail"
+                } else {
+                    val detail = firstCap?.summary ?: firstStep.errorDetail
+                        ?: "Required permission is still missing."
+                    "Cannot resume yet — blocker is still unresolved: $detail"
+                }
+                val newTaskState = if (disconnectedBlockerDetected) {
+                    AgentTaskState.FAILED
+                } else {
+                    AgentTaskState.PAUSED
+                }
+                if (disconnectedBlockerDetected) {
+                    stillBlocked.forEach { (step, _) ->
+                        agentRepository.upsertStep(
+                            step.copy(
+                                verificationStatus = AgentVerificationStatus.FAILED,
+                                resultEvidence = step.resultEvidence + mapOf("cp_blocker_type" to "SERVICE_CONNECTION_DISCONNECTED"),
+                                errorDetail = stopReason
+                            )
+                        )
+                    }
+                }
+                val refreshedSteps = agentRepository.getSteps(runId)
+                val verification = AgentResultVerifier.verify(run, refreshedSteps)
+                val candidate = run.copy(
+                    state = newTaskState,
+                    stopReason = stopReason,
+                    updatedAt = System.currentTimeMillis()
+                )
+                val synthesized = AgentResponseSynthesizer.synthesize(candidate, refreshedSteps, verification, newTaskState)
+                val updated = candidate.copy(
+                    verificationStatus = if (disconnectedBlockerDetected) AgentVerificationStatus.FAILED else verification.status,
+                    finalReportSummary = synthesized
+                )
+                agentRepository.upsertRun(updated)
+                logEvent(
+                    runId,
+                    if (disconnectedBlockerDetected) "RESUME_STOPPED_DISCONNECTED" else "RESUME_STILL_BLOCKED_PERMISSION",
+                    stopReason
+                )
+                return updated
+            }
+
             controlPlaneController?.clearPermissionBlockers(runId)
-            logEvent(runId, "PERMISSION_RESUME_CHECK", "Re-checking ${blockedSteps.size} permission-blocked step(s) while preserving completed work.")
+            logEvent(runId, "PERMISSION_RESUME_CHECK", "Capability verified available; resuming ${blockedSteps.size} step(s) while preserving completed work.")
         }
         return executionLoop.runLoop(
             runId = runId,
@@ -528,7 +636,15 @@ class AgentOrchestrator(
                                 maxDurationMs = run.budgetLimits.maxDurationMs
                             )
                         }
-                        val needsApproval = plan.steps.any { it.requiresApproval }
+                        val hasReadyApprovalStep = plan.steps.any { step ->
+                            step.requiresApproval && step.dependsOn.isEmpty()
+                        }
+                        val hasUnreadyTemplatedApproval = plan.steps.any { step ->
+                            step.requiresApproval && step.dependsOn.isNotEmpty() &&
+                                step.arguments.values.any { it.contains("{{") }
+                        }
+                        val needsApproval = hasReadyApprovalStep ||
+                            (plan.steps.any { it.requiresApproval } && !hasUnreadyTemplatedApproval)
                         val ready = assessedRun.copy(
                             state = if (needsApproval) AgentTaskState.WAITING_FOR_APPROVAL else AgentTaskState.PLAN_READY,
                             planVersion = plan.version,

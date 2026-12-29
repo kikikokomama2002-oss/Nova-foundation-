@@ -26,8 +26,8 @@ enum class WhatsAppSendState(val label: String) {
 class WhatsAppSendWorkflow(
     private val intentLauncher: (Context, Intent) -> Result<Unit> = ::defaultIntentLauncher,
     private val delayFn: suspend (Long) -> Unit = { ms -> delay(ms) },
-    private val pollAttempts: Int = 5,
-    private val pollIntervalMs: Long = 350L
+    private val pollAttempts: Int = 10,
+    private val pollIntervalMs: Long = 400L
 ) {
     suspend fun execute(
         context: Context,
@@ -41,7 +41,8 @@ class WhatsAppSendWorkflow(
         uiDriver: UiAutomationDriver?,
         intent: Intent,
         explicitComponent: ComponentName?,
-        resolutionNote: String? = null
+        resolutionNote: String? = null,
+        alternateRecipientName: String? = null
     ): CrossAppExecutionResult {
         val transitions = mutableListOf<UiStateTransitionRecord>()
         val cleanBody = messageBody.trim()
@@ -137,23 +138,34 @@ class WhatsAppSendWorkflow(
 
         // Step 4: Require live connected AccessibilityService to verify and tap Send.
         if (uiDriver == null || !uiDriver.isConnected) {
+            val enabledInSettings = runCatching { NovaAccessibilityService.isServiceEnabledInSettings(context) }.getOrDefault(false)
+            val reason = if (enabledInSettings) ManualInterventionReason.ACCESSIBILITY_DISCONNECTED else ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
+            val detailMsg = if (enabledInSettings) {
+                "WhatsApp draft opened, but automatic Send was not attempted because \"NOVA UI Automation\" is enabled in Settings while its binder is disconnected."
+            } else {
+                "WhatsApp draft opened, but automatic Send was not attempted because AccessibilityService is not live-connected."
+            }
             return buildResult(
                 success = false,
                 stage = WorkflowStage.CONTENT_COMPOSED,
                 state = WhatsAppSendState.FAILED_BEFORE_SENDING,
                 executionMethod = ExecutionMethod.INTENT_HANDOFF,
-                detail = "WhatsApp Send Not Attempted (Accessibility Disconnected)",
+                detail = if (enabledInSettings) "WhatsApp Send Not Attempted (Accessibility Binder Disconnected)" else "WhatsApp Send Not Attempted (Accessibility Disconnected)",
                 appName = effectiveAppName,
                 pkg = effectivePkg,
                 comp = explicitComponent?.flattenToShortString(),
                 chooserBypassed = chooserBypassed,
                 manualRequired = true,
-                reason = ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED,
-                remaining = "Enable and connect \"NOVA UI Automation\" in Accessibility Settings, or tap Send manually in WhatsApp.",
+                reason = reason,
+                remaining = if (enabledInSettings) {
+                    "Toggle \"NOVA UI Automation\" off and back on in Android Accessibility Settings, or tap Send manually in WhatsApp."
+                } else {
+                    "Enable and connect \"NOVA UI Automation\" in Accessibility Settings, or tap Send manually in WhatsApp."
+                },
                 verified = false,
-                summary = "WhatsApp draft opened, but automatic Send was not attempted because AccessibilityService is not live-connected.",
+                summary = detailMsg,
                 messageSent = "false",
-                errorDetail = "AccessibilityService is not connected.",
+                errorDetail = if (enabledInSettings) "AccessibilityService enabled but binder disconnected." else "AccessibilityService is not connected.",
                 doNotRetry = false,
                 bodyPreview = cleanBody,
                 transitions = transitions
@@ -161,17 +173,17 @@ class WhatsAppSendWorkflow(
         }
 
         // Step 5: Capture a FRESH snapshot after returning to WhatsApp.
-        var snapshot: UiScreenSnapshot? = null
+        var initialSnapshot: UiScreenSnapshot? = null
         for (attempt in 1..pollAttempts.coerceAtLeast(1)) {
             if (!uiDriver.isConnected) break
             val candidate = uiDriver.captureScreen()
             if (candidate != null && isWhatsAppPackage(candidate.packageName)) {
-                snapshot = candidate
+                initialSnapshot = candidate
                 break
             }
             if (attempt < pollAttempts) delayFn(pollIntervalMs)
         }
-        if (snapshot == null) {
+        if (initialSnapshot == null) {
             return buildResult(
                 success = false,
                 stage = WorkflowStage.CONTENT_COMPOSED,
@@ -194,6 +206,7 @@ class WhatsAppSendWorkflow(
                 transitions = transitions
             )
         }
+        var snapshot: UiScreenSnapshot = initialSnapshot
 
         transitions.add(
             UiStateTransitionRecord(
@@ -205,8 +218,8 @@ class WhatsAppSendWorkflow(
             )
         )
 
-        // Step 6: Verify conversation header matches intended recipient (name or phone digits).
-        if (!matchesRecipientHeader(snapshot, recipientDisplayName, recipientAddress)) {
+        // Step 6: Verify conversation header matches intended recipient (name, alias, or phone digits).
+        if (!matchesRecipientHeader(snapshot, recipientDisplayName, recipientAddress, alternateRecipientName)) {
             val expectedLabel = recipientDisplayName?.takeIf { it.isNotBlank() } ?: recipientAddress.ifBlank { "unknown" }
             transitions.add(
                 UiStateTransitionRecord(
@@ -266,7 +279,8 @@ class WhatsAppSendWorkflow(
             )
         }
 
-        if (composer.text?.trim() != cleanBody) {
+        val normalizedExpectedBody = normalizeMessageText(cleanBody)
+        if (normalizeMessageText(composer.text.orEmpty()) != normalizedExpectedBody) {
             val wrote = uiDriver.performSetText(composer.nodeId, cleanBody)
             if (!wrote) {
                 return buildResult(
@@ -291,10 +305,18 @@ class WhatsAppSendWorkflow(
                     transitions = transitions
                 )
             }
-            delayFn(pollIntervalMs)
-            snapshot = uiDriver.captureScreen()
-            composer = snapshot?.let(::findMessageComposer)
-            if (snapshot == null || composer == null || composer.text?.trim() != cleanBody) {
+            var verifiedComposer = false
+            for (textPoll in 1..minOf(pollAttempts.coerceAtLeast(1), 3)) {
+                delayFn(pollIntervalMs)
+                val refreshed = uiDriver.captureScreen() ?: continue
+                snapshot = refreshed
+                composer = findMessageComposer(refreshed)
+                if (composer != null && normalizeMessageText(composer.text.orEmpty()) == normalizedExpectedBody) {
+                    verifiedComposer = true
+                    break
+                }
+            }
+            if (composer == null || !verifiedComposer) {
                 return buildResult(
                     success = false,
                     stage = WorkflowStage.CONTENT_COMPOSED,
@@ -302,14 +324,14 @@ class WhatsAppSendWorkflow(
                     executionMethod = ExecutionMethod.ACCESSIBILITY_SERVICE,
                     detail = "WhatsApp Send Aborted (Draft Text Mismatch)",
                     appName = effectiveAppName,
-                    pkg = snapshot?.packageName ?: effectivePkg,
-                    comp = snapshot?.activityName,
+                    pkg = snapshot.packageName,
+                    comp = snapshot.activityName,
                     chooserBypassed = chooserBypassed,
                     manualRequired = true,
                     reason = ManualInterventionReason.UI_AUTOMATION_STOPPED,
                     remaining = "Check the message text in WhatsApp and tap Send manually.",
                     verified = false,
-                    summary = "Aborted before tapping Send: WhatsApp composer text did not match the approved message exactly.",
+                    summary = "Aborted before tapping Send: WhatsApp composer text did not match the approved message.",
                     messageSent = "false",
                     errorDetail = "Exact message text verification failed.",
                     doNotRetry = false,
@@ -371,6 +393,7 @@ class WhatsAppSendWorkflow(
 
         // Step 9: Check connection right before tapping, then tap Send EXACTLY ONCE (no blind retry).
         if (!uiDriver.isConnected) {
+            val enabledInSettings = runCatching { NovaAccessibilityService.isServiceEnabledInSettings(context) }.getOrDefault(false)
             return buildResult(
                 success = false,
                 stage = WorkflowStage.CONTENT_COMPOSED,
@@ -382,7 +405,7 @@ class WhatsAppSendWorkflow(
                 comp = snapshot.activityName,
                 chooserBypassed = chooserBypassed,
                 manualRequired = true,
-                reason = ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED,
+                reason = if (enabledInSettings) ManualInterventionReason.ACCESSIBILITY_DISCONNECTED else ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED,
                 remaining = "Reconnect AccessibilityService or tap Send manually in WhatsApp.",
                 verified = false,
                 summary = "Aborted before tapping Send: AccessibilityService disconnected immediately before dispatch.",
@@ -450,7 +473,7 @@ class WhatsAppSendWorkflow(
             if (!uiDriver.isConnected) break
             val snap = uiDriver.captureScreen() ?: continue
             postSnap = snap
-            recipientStillMatches = matchesRecipientHeader(snap, recipientDisplayName, recipientAddress)
+            recipientStillMatches = matchesRecipientHeader(snap, recipientDisplayName, recipientAddress, alternateRecipientName)
             val postComposer = findMessageComposer(snap)
             composerCleared = postComposer == null ||
                 postComposer.text.isNullOrBlank() ||
@@ -541,18 +564,27 @@ class WhatsAppSendWorkflow(
             pkg.equals("com.whatsapp.w4b", ignoreCase = true) ||
             pkg.contains("whatsapp", ignoreCase = true)
 
+    private fun normalizeMessageText(raw: String): String =
+        raw.replace("\r\n", "\n")
+            .lines()
+            .joinToString("\n") { it.trimEnd() }
+            .trim()
+
     private fun matchesRecipientHeader(
         snapshot: UiScreenSnapshot,
         recipientDisplayName: String?,
-        recipientAddress: String
+        recipientAddress: String,
+        alternateRecipientName: String? = null
     ): Boolean {
+        val screenHeight = snapshot.root?.bounds?.bottom?.takeIf { it > 0 } ?: 0
+        val headerMaxTop = if (screenHeight > 0) (screenHeight * 0.24f).toInt().coerceAtLeast(420) else 600
         val visibleHeaders = snapshot.allNodes.filter { node ->
             node.isVisible && !node.isEffectivelyEditable && (
                 node.viewIdResourceName?.endsWith("conversation_contact_name", true) == true ||
                     node.viewIdResourceName?.endsWith("contact_name", true) == true ||
                     node.viewIdResourceName?.endsWith("action_bar_title", true) == true ||
                     node.viewIdResourceName?.endsWith("toolbar_title", true) == true ||
-                    node.bounds.top in 0..420
+                    node.bounds.top in 0..headerMaxTop
                 )
         }
         val headerTexts = visibleHeaders.mapNotNull { n ->
@@ -560,9 +592,12 @@ class WhatsAppSendWorkflow(
         }
         if (headerTexts.isEmpty()) return false
 
-        val cleanName = recipientDisplayName?.trim().orEmpty()
-        if (cleanName.isNotEmpty()) {
-            if (headerTexts.any { it.contains(cleanName, ignoreCase = true) }) return true
+        val candidateNames = listOfNotNull(recipientDisplayName, alternateRecipientName)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        for (name in candidateNames) {
+            if (headerTexts.any { it.contains(name, ignoreCase = true) }) return true
         }
         val digits = recipientAddress.filter { it.isDigit() }
         if (digits.length >= 6) {
@@ -590,16 +625,21 @@ class WhatsAppSendWorkflow(
             val idSuffix = node.viewIdResourceName?.substringAfterLast('/')?.lowercase().orEmpty()
             val desc = node.contentDescription?.trim()?.lowercase().orEmpty()
             val text = node.text?.trim()?.lowercase().orEmpty()
-            idSuffix == "send" ||
-                idSuffix == "send_button" ||
-                desc == "send" ||
-                desc == "send message" ||
-                text == "send"
+            idSuffix in SEND_RESOURCE_IDS ||
+                desc in SEND_LABELS ||
+                text in SEND_LABELS
         }
         // Deduplicate parent/child pairs representing the same clickable Send button.
         return candidates.distinctBy { n ->
             if (n.bounds.isValid) "${n.bounds.left},${n.bounds.top},${n.bounds.right},${n.bounds.bottom}" else n.nodeId
         }
+    }
+
+    companion object {
+        private val SEND_RESOURCE_IDS = setOf("send", "send_button", "send_btn")
+        private val SEND_LABELS = setOf(
+            "send", "send message", "enviar", "envoyer", "senden", "invia", "إرسال", "भेजें", "kirim"
+        )
     }
 
     private fun buildResult(

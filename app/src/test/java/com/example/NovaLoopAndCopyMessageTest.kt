@@ -334,7 +334,7 @@ class NovaLoopAndCopyMessageTest {
         }
         val capNegotiator = object : CapabilityNegotiator {
             override fun assess(): RuntimeCapabilitySnapshot =
-                makeCapSnapshot(RuntimeCapabilityState.NEEDS_SERVICE_CONNECTION, a11yEnabled = true, a11yConnected = false)
+                makeCapSnapshot(RuntimeCapabilityState.NEEDS_USER_PERMISSION, a11yEnabled = false, a11yConnected = false)
         }
         val planJson = """{"rationale":"tap send","completion_criteria":["sent"],"steps":[{"id":"s1","description":"Click Send in WhatsApp","objective":"click","tool_id":"ui_automation","arguments":{"action":"click","text":"Send"},"risk":"LOW"}]}"""
         val ai = FakeAiProvider(responses = mutableListOf(completedAi(planJson, 40, 40)))
@@ -346,7 +346,7 @@ class NovaLoopAndCopyMessageTest {
         assertEquals(AgentVerificationStatus.WAITING_FOR_PERMISSION, run.verificationStatus)
         assertEquals(0, permTool.executions)
         assertEquals(1, ai.callCount) // No replanning burned on permission blocker!
-        assertTrue(run.finalReportSummary!!.contains("live binder is not connected"))
+        assertTrue(run.finalReportSummary!!.contains("Accessibility permission is disabled"))
         assertTrue(run.finalReportSummary!!.contains("What you need to do:"))
 
         // Verify classifier never marks MissingPermission/PERMISSION_DENIED/UNSUPPORTED as shouldReplan

@@ -93,6 +93,12 @@ class DefaultToolPermissionManager(
         return state?.status == com.example.domain.model.PermissionStatus.GRANTED
     }
 
+    override fun isAwaitingServiceConnection(permissionId: String): Boolean {
+        if (permissionId != "accessibility") return false
+        val state = permissionRepository.checkAllPermissions().find { it.type.id == permissionId }
+        return state?.status == com.example.domain.model.PermissionStatus.NOT_CONFIGURED
+    }
+
     override fun getCapabilityNote(permissionId: String): String? {
         return permissionRepository.checkAllPermissions()
             .find { it.type.id == permissionId }
@@ -279,22 +285,42 @@ class ToolExecutionEngine(
             }
         }
 
-        // Check permissions before running tools that strictly require them (except status checks).
-        val isStatusCheck = validated["action"].equals("status", true) || validated["action"].equals("list_local", true)
+        // Check permissions before running tools that strictly require them (except read-only status/capability probes).
+        val actionLower = validated["action"]?.lowercase().orEmpty()
+        val isStatusCheck = actionLower == "status" ||
+            actionLower == "list_local" ||
+            (def.id == "shizuku_environment" && actionLower in setOf("status", "capabilities", "diagnostics")) ||
+            (def.id == com.example.automation.CrossAppWorkflowTool.TOOL_ID && actionLower in setOf("automation_status", "list_strategies"))
         if (!isStatusCheck && def.id != UiAutomationTool.TOOL_ID && def.id != ShizukuStatusTool.TOOL_ID) {
             val missing = permissionManager.checkMissingPermissions(def)
             if (missing.isNotEmpty()) {
-                val detail = missing.joinToString("; ") { id ->
-                    permissionManager.getCapabilityNote(id) ?: "$id permission is not granted."
+                val awaitingConnection = missing.filter { permissionManager.isAwaitingServiceConnection(it) }
+                val genuinelyMissing = missing - awaitingConnection.toSet()
+                if (genuinelyMissing.isNotEmpty()) {
+                    val detail = genuinelyMissing.joinToString("; ") { id ->
+                        permissionManager.getCapabilityNote(id) ?: "$id permission is not granted."
+                    }
+                    logEvent(
+                        action = "Tool Missing Permission",
+                        description = "${def.name} blocked (missing: ${genuinelyMissing.joinToString(", ")})",
+                        status = ActivityStatus.FAILED,
+                        taskId = request.context.taskId,
+                        errorDetail = detail
+                    )
+                    return ToolExecutionResult.MissingPermission(def.id, genuinelyMissing, detail)
+                }
+                val detail = awaitingConnection.joinToString("; ") { id ->
+                    permissionManager.getCapabilityNote(id)
+                        ?: "$id is enabled in Settings, but its live service binder is not connected yet."
                 }
                 logEvent(
-                    action = "Tool Missing Permission",
-                    description = "${def.name} blocked (missing: ${missing.joinToString(", ")})",
+                    action = "Tool Service Disconnected",
+                    description = "${def.name} waiting for live service connection (${awaitingConnection.joinToString(", ")})",
                     status = ActivityStatus.FAILED,
                     taskId = request.context.taskId,
                     errorDetail = detail
                 )
-                return ToolExecutionResult.MissingPermission(def.id, missing, detail)
+                return ToolExecutionResult.Failed(detail, ToolErrorType.EXECUTION_FAILED)
             }
         }
 

@@ -355,7 +355,7 @@ object AgentTaskVerifier {
                     ActionVerificationState.VERIFIED
                 else -> ActionVerificationState.UNVERIFIED
             }
-            explicitVerified && (!handoffTool || uiTransitionObserved || out["ui_transitions_count"] != null) ->
+            explicitVerified && (!handoffTool || isReadOnlyAction || uiTransitionObserved || out["ui_transitions_count"] != null) ->
                 ActionVerificationState.VERIFIED
             dispatch.dispatchState == ActionDispatchState.PARTIAL -> ActionVerificationState.UNVERIFIED
             uiTransitionObserved && (!proposal.expectedTextAfter.isNullOrBlank() || !proposal.expectedPackageAfter.isNullOrBlank()) ->

@@ -164,7 +164,11 @@ class NotesIntegrationAdapter(
     private val appDiscoveryEngine: AppDiscoveryEngine,
     private val intentLauncher: (Context, Intent) -> Result<Unit> = ::defaultIntentLauncher,
     private val delayFn: suspend (Long) -> Unit = { ms -> delay(ms) },
-    private val clockFn: () -> Long = { System.currentTimeMillis() }
+    private val clockFn: () -> Long = { System.currentTimeMillis() },
+    private val editorPollAttempts: Int = 12,
+    private val editorPollIntervalMs: Long = 300L,
+    private val postSavePollAttempts: Int = 10,
+    private val postSaveIntervalMs: Long = 250L
 ) : AppIntegrationAdapter {
 
     override val id: String = "generic_notes_adapter"
@@ -401,11 +405,21 @@ class NotesIntegrationAdapter(
             )
         }
 
-        val noAutoReason = ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
-        val remainingText =
+        val noAutoReason = if (runCatching { NovaAccessibilityService.isServiceEnabledInSettings(context) }.getOrDefault(false)) {
+            ManualInterventionReason.ACCESSIBILITY_DISCONNECTED
+        } else {
+            ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
+        }
+        val remainingText = if (noAutoReason == ManualInterventionReason.ACCESSIBILITY_DISCONNECTED) {
+            "NOVA UI Automation is enabled in Settings, but its binder is disconnected. Toggle it off/on in Accessibility Settings, or tap Save inside ${targetApp.appName}."
+        } else {
             "Confirm and tap Save inside ${targetApp.appName} (enable NOVA UI Automation in Accessibility Settings for automated save verification)."
-        val summaryText =
+        }
+        val summaryText = if (noAutoReason == ManualInterventionReason.ACCESSIBILITY_DISCONNECTED) {
+            "Opened ${targetApp.appName} directly with the prepared note (Share Sheet bypassed). Automated save was skipped because AccessibilityService is enabled but disconnected."
+        } else {
             "Opened ${targetApp.appName} directly with the prepared note (Share Sheet bypassed). Save state cannot be verified without an active AccessibilityService."
+        }
         return CrossAppExecutionResult(
             success = true,
             stage = WorkflowStage.CONTENT_COMPOSED,
@@ -444,14 +458,19 @@ class NotesIntegrationAdapter(
         val transitions = mutableListOf<UiStateTransitionRecord>()
         val uniqueMarker = title.takeIf { it.isNotBlank() } ?: body.lineSequence().firstOrNull { it.isNotBlank() }?.take(36).orEmpty()
 
-        // 1. Observe post-launch editor screen (wait briefly for target app to enter foreground).
-        delayFn(150L)
-        var preSave = uiDriver.captureScreen()
-        var attempts = 0
-        while (attempts < 3 && (preSave == null || !preSave.packageName.equals(targetApp.packageName, ignoreCase = true))) {
-            delayFn(150L)
-            preSave = uiDriver.captureScreen()
-            attempts++
+        // 1. Observe post-launch editor screen (poll generously for cold launch).
+        var preSave: UiScreenSnapshot? = null
+        val maxEditorPolls = editorPollAttempts.coerceAtLeast(1)
+        for (attempt in 1..maxEditorPolls) {
+            delayFn(editorPollIntervalMs)
+            val candidate = uiDriver.captureScreen()
+            if (candidate != null && candidate.packageName.equals(targetApp.packageName, ignoreCase = true)) {
+                preSave = candidate
+                break
+            }
+            if (attempt == maxEditorPolls) {
+                preSave = candidate
+            }
         }
 
         if (preSave == null || !preSave.packageName.equals(targetApp.packageName, ignoreCase = true)) {
@@ -466,7 +485,7 @@ class NotesIntegrationAdapter(
                 executionMethod = uiDriver.driverLabel
             )
             return CrossAppExecutionResult(
-                success = true,
+                success = false,
                 stage = WorkflowStage.CONTENT_COMPOSED,
                 selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
                 executionMethod = ExecutionMethod.INTENT_HANDOFF,
@@ -504,11 +523,113 @@ class NotesIntegrationAdapter(
         // 2. Locate concrete Save / Done / Check control on the live screen.
         val saveMatch = findUniqueNoteSaveControl(preSave)
         if (saveMatch !is SaveControlMatch.Found) {
+            // Modern auto-save note apps (Samsung Notes / Keep) often commit on Navigate Up / Back instead of a "Save" button.
+            val isAutoSaveApp = targetApp.packageName.lowercase() in AUTO_SAVE_NOTE_PACKAGES
+            val markerInEditor = uniqueMarker.isNotBlank() && preSave.containsText(uniqueMarker)
+            if (saveMatch is SaveControlMatch.NotFound && isAutoSaveApp && markerInEditor) {
+                val navUpNode = findUniqueAutoSaveNavigateUpControl(preSave)
+                val navLabel = navUpNode?.let {
+                    it.contentDescription?.takeIf { d -> d.isNotBlank() }
+                        ?: it.text?.takeIf { t -> t.isNotBlank() }
+                        ?: it.viewIdResourceName?.substringAfterLast("/")
+                        ?: "Navigate up"
+                } ?: "Back"
+                val exitDispatched = if (navUpNode != null) {
+                    uiDriver.performClick(navUpNode.nodeId)
+                } else {
+                    uiDriver.performBack()
+                }
+                if (exitDispatched) {
+                    transitions += UiStateTransitionRecord(
+                        stepId = "notes_autosave_exit",
+                        state = UiAutomationRunState.EXECUTING_ACTION,
+                        actionLabel = "AutoSaveExit($navLabel)",
+                        screenPackage = preSave.packageName,
+                        outcome = "COMMIT_ACTION_DISPATCHED (auto-save exit via $navLabel)",
+                        timestampMs = clockFn(),
+                        executionMethod = uiDriver.driverLabel
+                    )
+                    var postSave: UiScreenSnapshot? = null
+                    var persistence = PersistenceCheck(false, "Post-exit screen observation was unavailable.")
+                    for (attempt in 1..postSavePollAttempts.coerceAtLeast(1)) {
+                        delayFn(postSaveIntervalMs)
+                        val candidate = uiDriver.captureScreen() ?: continue
+                        postSave = candidate
+                        persistence = evaluateNoteSavePersistence(preSave, candidate, navUpNode?.nodeId ?: "__autosave_back__", uniqueMarker, requireScreenOrActivityChange = true)
+                        if (persistence.verified) break
+                    }
+                    transitions += UiStateTransitionRecord(
+                        stepId = "notes_verify_persistence",
+                        state = if (persistence.verified) UiAutomationRunState.COMPLETED else UiAutomationRunState.PAUSED_FOR_USER,
+                        actionLabel = "VerifyAutoSavePersistence",
+                        screenPackage = postSave?.packageName,
+                        outcome = persistence.evidence,
+                        timestampMs = clockFn(),
+                        executionMethod = uiDriver.driverLabel
+                    )
+                    return if (persistence.verified) {
+                        CrossAppExecutionResult(
+                            success = true,
+                            stage = WorkflowStage.CONTENT_SAVED,
+                            selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                            executionMethod = ExecutionMethod.ACCESSIBILITY_SERVICE,
+                            executionMethodDetail = "$mechanismLabel + Auto-Save Exit Verified ($navLabel)",
+                            targetAppName = targetApp.appName,
+                            targetPackage = targetApp.packageName,
+                            targetComponent = chosenComp?.flattenToShortString(),
+                            chooserBypassed = true,
+                            manualInterventionRequired = false,
+                            manualInterventionReason = ManualInterventionReason.NONE,
+                            remainingUserAction = null,
+                            verified = true,
+                            summary = "Created and verified auto-saved note in ${targetApp.appName}: ${persistence.evidence}",
+                            contentPreview = combinedText.take(240),
+                            uiTransitions = transitions,
+                            metadata = mapOf(
+                                "note_title" to title.ifBlank { "NOVA Note" },
+                                "save_control" to navLabel,
+                                "save_mode" to "autosave_exit",
+                                "persistence_evidence" to persistence.evidence,
+                                "accessibility_connected" to "true"
+                            )
+                        )
+                    } else {
+                        CrossAppExecutionResult(
+                            success = false,
+                            stage = WorkflowStage.COMMIT_ACTION_OBSERVED,
+                            selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
+                            executionMethod = ExecutionMethod.ACCESSIBILITY_SERVICE,
+                            executionMethodDetail = "$mechanismLabel + Auto-Save Exit Unverified",
+                            targetAppName = targetApp.appName,
+                            targetPackage = targetApp.packageName,
+                            targetComponent = chosenComp?.flattenToShortString(),
+                            chooserBypassed = true,
+                            manualInterventionRequired = true,
+                            manualInterventionReason = ManualInterventionReason.UI_AUTOMATION_STOPPED,
+                            remainingUserAction = "Verify that the note was auto-saved in ${targetApp.appName}.",
+                            verified = false,
+                            summary = "Exited ${targetApp.appName} editor via $navLabel, but auto-save persistence could not be verified: ${persistence.evidence}",
+                            contentPreview = combinedText.take(240),
+                            errorDetail = persistence.evidence,
+                            uiTransitions = transitions,
+                            metadata = mapOf(
+                                "note_title" to title.ifBlank { "NOVA Note" },
+                                "save_control" to navLabel,
+                                "save_mode" to "autosave_exit",
+                                "persistence_evidence" to persistence.evidence,
+                                "accessibility_connected" to "true"
+                            )
+                        )
+                    }
+                }
+            }
+
             val (reason, detail) = when (saveMatch) {
                 is SaveControlMatch.Ambiguous -> ManualInterventionReason.AMBIGUOUS_TARGET to
                     "Multiple matching Save controls found (${saveMatch.labels.joinToString(", ")}); refused to guess."
                 SaveControlMatch.NotFound -> ManualInterventionReason.UNSUPPORTED_APP_FLOW to
                     "No unambiguous Save/Done control was visible in ${targetApp.appName}; stopped truthfully at CONTENT_COMPOSED."
+                is SaveControlMatch.Found -> error("Unreachable: handled above")
             }
             transitions += UiStateTransitionRecord(
                 stepId = "notes_locate_save",
@@ -520,7 +641,7 @@ class NotesIntegrationAdapter(
                 executionMethod = uiDriver.driverLabel
             )
             return CrossAppExecutionResult(
-                success = true,
+                success = false,
                 stage = WorkflowStage.CONTENT_COMPOSED,
                 selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
                 executionMethod = ExecutionMethod.INTENT_HANDOFF,
@@ -535,6 +656,7 @@ class NotesIntegrationAdapter(
                 verified = false,
                 summary = "Opened ${targetApp.appName} with note content (Share Sheet bypassed). $detail",
                 contentPreview = combinedText.take(240),
+                errorDetail = detail,
                 uiTransitions = transitions,
                 metadata = mapOf(
                     "note_title" to title.ifBlank { "NOVA Note" },
@@ -604,9 +726,16 @@ class NotesIntegrationAdapter(
             executionMethod = uiDriver.driverLabel
         )
 
-        // 4. Observe post-save screen & independently verify persistence (never trust click==true alone).
-        delayFn(200L)
-        val postSave = uiDriver.captureScreen()
+        // 4. Poll post-save screen & independently verify persistence (never trust click==true alone).
+        var postSave: UiScreenSnapshot? = null
+        var persistence = PersistenceCheck(false, "Post-save screen observation was unavailable.")
+        for (attempt in 1..postSavePollAttempts.coerceAtLeast(1)) {
+            delayFn(postSaveIntervalMs)
+            val candidate = uiDriver.captureScreen() ?: continue
+            postSave = candidate
+            persistence = evaluateNoteSavePersistence(preSave, candidate, saveNode.nodeId, uniqueMarker)
+            if (persistence.verified) break
+        }
         transitions += UiStateTransitionRecord(
             stepId = "notes_observe_post_save",
             state = UiAutomationRunState.WAITING_FOR_TRANSITION,
@@ -616,8 +745,6 @@ class NotesIntegrationAdapter(
             timestampMs = clockFn(),
             executionMethod = uiDriver.driverLabel
         )
-
-        val persistence = evaluateNoteSavePersistence(preSave, postSave, saveNode.nodeId, uniqueMarker)
         transitions += UiStateTransitionRecord(
             stepId = "notes_verify_persistence",
             state = if (persistence.verified) UiAutomationRunState.COMPLETED else UiAutomationRunState.PAUSED_FOR_USER,
@@ -655,7 +782,7 @@ class NotesIntegrationAdapter(
             )
         } else {
             CrossAppExecutionResult(
-                success = true,
+                success = false,
                 stage = WorkflowStage.COMMIT_ACTION_OBSERVED,
                 selectedStrategy = ExecutionStrategy.ACCESSIBILITY_AUTOMATION,
                 executionMethod = ExecutionMethod.ACCESSIBILITY_SERVICE,
@@ -670,6 +797,7 @@ class NotesIntegrationAdapter(
                 verified = false,
                 summary = "Tapped Save (\"$saveLabel\") in ${targetApp.appName}, but persistence could not be independently verified: ${persistence.evidence}",
                 contentPreview = combinedText.take(240),
+                errorDetail = persistence.evidence,
                 uiTransitions = transitions,
                 metadata = mapOf(
                     "note_title" to title.ifBlank { "NOVA Note" },
@@ -702,11 +830,11 @@ class NotesIntegrationAdapter(
             val exactScore = when {
                 label.equals("save", ignoreCase = true) || desc.equals("save", ignoreCase = true) -> 100
                 label.equals("save note", ignoreCase = true) || desc.equals("save note", ignoreCase = true) -> 100
-                resSuffix.equals("save", ignoreCase = true) || resSuffix.equals("menu_save", ignoreCase = true) ||
-                    resSuffix.equals("btn_save", ignoreCase = true) || resSuffix.equals("save_button", ignoreCase = true) ||
-                    resSuffix.equals("done", ignoreCase = true) || resSuffix.equals("menu_done", ignoreCase = true) -> 95
+                resSuffix in SAVE_RESOURCE_IDS -> 95
                 label.equals("done", ignoreCase = true) || desc.equals("done", ignoreCase = true) -> 90
-                desc.equals("save changes", ignoreCase = true) || resSuffix.contains("save_note") -> 90
+                desc.equals("save changes", ignoreCase = true) || desc.equals("confirm", ignoreCase = true) ||
+                    label.equals("save changes", ignoreCase = true) || resSuffix.contains("save_note") ||
+                    resSuffix.contains("save_and_close") -> 90
                 else -> 0
             }
             if (exactScore > 0) node to exactScore else null
@@ -729,11 +857,30 @@ class NotesIntegrationAdapter(
         }
     }
 
+    internal fun findUniqueAutoSaveNavigateUpControl(snapshot: UiScreenSnapshot): AccessibleNode? {
+        val candidates = snapshot.allNodes.filter { node ->
+            if (!node.isVisible || !node.isEnabled || !node.isEffectivelyClickable) return@filter false
+            val label = node.text?.trim()?.lowercase().orEmpty()
+            val desc = node.contentDescription?.trim()?.lowercase().orEmpty()
+            val resSuffix = node.viewIdResourceName?.substringAfterLast("/")?.trim()?.lowercase().orEmpty()
+            val combined = "$label $desc $resSuffix"
+            if (NEGATIVE_SAVE_TOKENS.any { combined.contains(it) }) return@filter false
+            desc == "navigate up" ||
+                desc == "back" ||
+                label == "navigate up" ||
+                resSuffix in NAVIGATE_UP_RESOURCE_IDS
+        }.distinctBy { n ->
+            if (n.bounds.isValid) "${n.bounds.left},${n.bounds.top},${n.bounds.right},${n.bounds.bottom}" else n.nodeId
+        }
+        return candidates.singleOrNull()
+    }
+
     internal fun evaluateNoteSavePersistence(
         preSave: UiScreenSnapshot,
         postSave: UiScreenSnapshot?,
         saveNodeId: String,
-        uniqueMarker: String
+        uniqueMarker: String,
+        requireScreenOrActivityChange: Boolean = false
     ): PersistenceCheck {
         if (postSave == null) {
             return PersistenceCheck(false, "Post-save screen observation was unavailable.")
@@ -748,6 +895,8 @@ class NotesIntegrationAdapter(
         val activityChanged = !preSave.activityName.isNullOrBlank() &&
             !postSave.activityName.isNullOrBlank() &&
             !preSave.activityName.equals(postSave.activityName, ignoreCase = true)
+        val exitedEditableEditor = preSave.allNodes.any { it.isVisible && it.isEffectivelyEditable } &&
+            postSave.allNodes.none { it.isVisible && it.isEffectivelyEditable }
         val markerVisible = uniqueMarker.isNotBlank() && postSave.containsText(uniqueMarker)
         val visibleTexts = postSave.allNodes
             .filter { it.isVisible }
@@ -768,8 +917,10 @@ class NotesIntegrationAdapter(
                 PersistenceCheck(false, "Negative save status observed on screen (\"${negativeIndicatorFound.take(60)}\"); note is not confirmed saved.")
             saveStillVisible ->
                 PersistenceCheck(false, "Save control is still visible on screen after click; note may not be saved.")
-            !saveStillVisible && markerVisible && activityChanged ->
-                PersistenceCheck(true, "Editor exited (${postSave.activityName}), Save control cleared, and note \"$uniqueMarker\" is visible.")
+            requireScreenOrActivityChange && !activityChanged && !exitedEditableEditor && !explicitSavedIndicator ->
+                PersistenceCheck(false, "Editor did not exit and no explicit saved confirmation appeared after auto-save exit.")
+            !saveStillVisible && markerVisible && (activityChanged || exitedEditableEditor) ->
+                PersistenceCheck(true, "Editor exited (${postSave.activityName ?: "list view"}), Save control cleared, and note \"$uniqueMarker\" is visible.")
             !saveStillVisible && markerVisible ->
                 PersistenceCheck(true, "Save control cleared and note \"$uniqueMarker\" persisted on screen.")
             !saveStillVisible && explicitSavedIndicator ->
@@ -780,9 +931,21 @@ class NotesIntegrationAdapter(
     }
 
     companion object {
+        private val AUTO_SAVE_NOTE_PACKAGES = setOf(
+            "com.samsung.android.app.notes",
+            "com.google.android.keep"
+        )
+        private val SAVE_RESOURCE_IDS = setOf(
+            "save", "menu_save", "btn_save", "save_btn", "save_button", "action_save",
+            "toolbar_save", "composer_save", "ic_save", "done", "menu_done", "btn_done",
+            "done_button", "menu_confirm", "confirm"
+        )
+        private val NAVIGATE_UP_RESOURCE_IDS = setOf(
+            "navigate_up", "action_back", "ic_back", "toolbar_back", "up", "home"
+        )
         private val NEGATIVE_SAVE_TOKENS = listOf("discard", "cancel", "delete", "trash", "remove", "unsaved", "don't save", "do not save")
         private val NEGATIVE_PERSISTENCE_TOKENS = listOf("unsaved", "not saved", "save failed", "failed to save", "could not save", "couldn't save", "don't save", "do not save")
-        private val POSITIVE_SAVED_REGEX = Regex("""\b(note\s+saved|changes\s+saved|saved)\b""", RegexOption.IGNORE_CASE)
+        private val POSITIVE_SAVED_REGEX = Regex("""\b(note\s+saved|changes\s+saved|auto[\s-]?saved|saved)\b""", RegexOption.IGNORE_CASE)
     }
 }
 
@@ -915,10 +1078,11 @@ class DirectShareTargetAdapter(
                 targetComponent = comp.flattenToShortString(),
                 chooserBypassed = true,
                 manualInterventionRequired = true,
-                manualInterventionReason = if (uiDriver?.isConnected == true) {
-                    ManualInterventionReason.UNSUPPORTED_APP_FLOW
-                } else {
-                    ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
+                manualInterventionReason = when {
+                    uiDriver?.isConnected == true -> ManualInterventionReason.UNSUPPORTED_APP_FLOW
+                    runCatching { NovaAccessibilityService.isServiceEnabledInSettings(context) }.getOrDefault(false) ->
+                        ManualInterventionReason.ACCESSIBILITY_DISCONNECTED
+                    else -> ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
                 },
                 remainingUserAction = "Review and finish submitting inside ${app.appName}.",
                 verified = false,
@@ -979,6 +1143,7 @@ class MessagingIntegrationAdapter(
         val subject = request.title?.trim().orEmpty()
 
         var resolvedAddress = rawTarget
+        var resolvedDisplayName: String? = null
         var targetResolved = false
         var resolutionNote: String? = null
 
@@ -990,6 +1155,7 @@ class MessagingIntegrationAdapter(
                     when (val lookup = contactResolver.resolveEmail(rawTarget)) {
                         is ContactLookupResult.Resolved -> {
                             resolvedAddress = lookup.value
+                            resolvedDisplayName = lookup.displayName
                             targetResolved = true
                             resolutionNote = "Resolved \"${lookup.displayName}\" -> ${lookup.value}"
                         }
@@ -1013,6 +1179,7 @@ class MessagingIntegrationAdapter(
                     when (val lookup = contactResolver.resolvePhone(rawTarget)) {
                         is ContactLookupResult.Resolved -> {
                             resolvedAddress = lookup.value
+                            resolvedDisplayName = lookup.displayName
                             targetResolved = true
                             resolutionNote = "Resolved \"${lookup.displayName}\" -> ${lookup.value}"
                         }
@@ -1100,11 +1267,12 @@ class MessagingIntegrationAdapter(
                     request.extras["user_approved_send"] == "true"
                 )
         ) {
+            val rawName = rawTarget.takeIf { it.isNotEmpty() && !it.all { c -> c.isDigit() || c == '+' || c == ' ' || c == '-' } }
             return whatsAppSendWorkflow.execute(
                 context = context,
                 targetAppName = request.targetAppQuery ?: "WhatsApp",
                 targetPackage = request.targetPackage ?: explicitComp?.packageName ?: intent.`package`,
-                recipientDisplayName = rawTarget.takeIf { it.isNotEmpty() && !it.all { c -> c.isDigit() || c == '+' || c == ' ' || c == '-' } },
+                recipientDisplayName = resolvedDisplayName ?: rawName,
                 recipientAddress = resolvedAddress,
                 messageBody = body,
                 targetResolved = targetResolved,
@@ -1112,7 +1280,8 @@ class MessagingIntegrationAdapter(
                 uiDriver = uiDriver,
                 intent = intent,
                 explicitComponent = explicitComp,
-                resolutionNote = resolutionNote
+                resolutionNote = resolutionNote,
+                alternateRecipientName = rawName?.takeIf { it != resolvedDisplayName }
             )
         }
 

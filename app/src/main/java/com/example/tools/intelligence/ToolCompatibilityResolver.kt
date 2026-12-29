@@ -60,16 +60,33 @@ class ToolCompatibilityResolver(
         }
 
         if (missingPerms.isNotEmpty()) {
-            val permLabels = missingPerms.map { id ->
-                permissionManager.getCapabilityNote(id) ?: id
+            val awaitingConnection = missingPerms.filter { permissionManager.isAwaitingServiceConnection(it) }
+            val genuinelyMissing = missingPerms - awaitingConnection.toSet()
+            val awaitingNotes = awaitingConnection.map { id ->
+                permissionManager.getCapabilityNote(id)
+                    ?: "$id is enabled in Settings, awaiting live service binder connection."
+            }
+            if (genuinelyMissing.isNotEmpty()) {
+                val permLabels = genuinelyMissing.map { id ->
+                    permissionManager.getCapabilityNote(id) ?: id
+                }
+                return ToolCompatibilityReport(
+                    toolId = definition.id,
+                    status = ToolCompatibilityStatus.REQUIRES_PERMISSION,
+                    isRunnableNow = false,
+                    missingPermissions = genuinelyMissing,
+                    missingPreconditions = (permLabels + awaitingNotes + missingPreconditions).distinct(),
+                    summary = "Missing permission(s): ${genuinelyMissing.joinToString(", ")}",
+                    fallbackToolId = fallback
+                )
             }
             return ToolCompatibilityReport(
                 toolId = definition.id,
-                status = ToolCompatibilityStatus.REQUIRES_PERMISSION,
+                status = ToolCompatibilityStatus.REQUIRES_SYSTEM_SUPPORT,
                 isRunnableNow = false,
-                missingPermissions = missingPerms,
-                missingPreconditions = (permLabels + missingPreconditions).distinct(),
-                summary = "Missing permission(s): ${missingPerms.joinToString(", ")}",
+                missingPermissions = emptyList(),
+                missingPreconditions = (awaitingNotes + missingPreconditions).distinct(),
+                summary = "Service enabled in Settings, awaiting live binder connection (${awaitingConnection.joinToString(", ")}).",
                 fallbackToolId = fallback
             )
         }

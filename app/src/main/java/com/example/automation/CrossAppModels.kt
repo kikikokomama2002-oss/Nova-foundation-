@@ -37,6 +37,7 @@ enum class ManualInterventionReason(val label: String) {
     NONE("None"),
     PERMISSION_REQUIRED("Android permission required"),
     ACCESSIBILITY_NOT_ENABLED("AccessibilityService not declared or enabled"),
+    ACCESSIBILITY_DISCONNECTED("AccessibilityService enabled but binder disconnected"),
     SHIZUKU_NOT_AUTHORIZED("Shizuku not running or authorized"),
     SENSITIVE_CONFIRMATION("Sensitive action requires explicit user confirmation"),
     AMBIGUOUS_TARGET("Target application or contact is ambiguous"),

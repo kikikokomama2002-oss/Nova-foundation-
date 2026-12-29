@@ -156,6 +156,13 @@ class AgentExecutionController(
         sessions[taskId]?.ledger?.clearAllPermissionBlockers()
     }
 
+    fun assessCapabilities(): RuntimeCapabilitySnapshot? =
+        runCatching { capabilityNegotiator?.assess() }.getOrNull()
+
+    suspend fun tryRecoverCapability(capabilityId: String): Boolean =
+        runCatching { capabilityNegotiator?.tryRecoverServiceConnection(capabilityId) ?: false }
+            .getOrDefault(false)
+
     fun recordAndShouldEmitFailure(event: StructuredFailureEvent): Boolean =
         failureDeduplicator.recordAndShouldEmitToUi(event)
 

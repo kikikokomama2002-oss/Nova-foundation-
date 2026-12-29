@@ -256,7 +256,7 @@ class DeviceCapabilityManager(
                         "BIND_ACCESSIBILITY_SERVICE is not declared in this installed APK build."
                     a11yConnected -> CapabilityAvailability.AVAILABLE to
                         "NovaAccessibilityService is enabled and live-connected for semantic UI inspection and approval-gated actions."
-                    a11yEnabled -> CapabilityAvailability.UNSUPPORTED to
+                    a11yEnabled -> CapabilityAvailability.AWAITING_CONNECTION to
                         "Enabled in Android Accessibility Settings, but awaiting live binder connection (not a permission denial). Toggle off/on in Accessibility Settings if it stays disconnected."
                     else -> CapabilityAvailability.REQUIRES_PERMISSION to
                         "Registered in this APK. Enable \"NOVA UI Automation\" in Android Settings → Accessibility (on Android 13+ sideloaded APKs, unlock via App Info → ⋮ → Allow restricted settings)."

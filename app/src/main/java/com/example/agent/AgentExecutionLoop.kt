@@ -69,6 +69,7 @@ class AgentExecutionLoop(
         val baseElapsedMs = run.budgetUsage.elapsedMs
         var usage = run.budgetUsage
         val reobserveCounts = mutableMapOf<String, Int>()
+        val serviceRecoveryAttempts = mutableMapOf<String, Int>()
         val persistedNoProgress = controller.journalRepository?.getNoProgressState(runId)
         val lastStepErrorSignatures = persistedNoProgress?.lastStepErrorSignatures?.toMutableMap() ?: mutableMapOf()
         var consecutiveFailedSteps = persistedNoProgress?.consecutiveFailures ?: 0
@@ -184,6 +185,10 @@ class AgentExecutionLoop(
                 approvedFingerprint != null &&
                 approvedFingerprint == resolvedFingerprint
 
+            val crossAppAction = resolvedArgs["action"]?.trim()?.lowercase().orEmpty()
+            val isCrossAppUiStep = readyStep.toolId == com.example.automation.CrossAppWorkflowTool.TOOL_ID &&
+                crossAppAction !in setOf("", "automation_status", "list_strategies")
+            val a11yReady = controller.assessCapabilities()?.accessibility?.backendExecutable == true
             val actionKind = com.example.agent.control.ControlPlaneProposal.inferActionKind(readyStep.toolId, resolvedArgs)
             val proposal = com.example.agent.control.ControlPlaneProposal(
                 proposalId = "${readyStep.stepId}_v${run.planVersion}_a${readyStep.retryCount}",
@@ -198,7 +203,8 @@ class AgentExecutionLoop(
                 targetPackage = resolvedArgs["target_package"],
                 targetDescription = resolvedArgs["target_app"] ?: resolvedArgs["contact"] ?: resolvedArgs["target"],
                 isFinalCommit = actionKind.isFinalCommit,
-                requiresObservation = readyStep.toolId == "ui_automation" && controller.hasLiveObservationProvider,
+                requiresObservation = (readyStep.toolId == "ui_automation" || (isCrossAppUiStep && a11yReady)) &&
+                    controller.hasLiveObservationProvider,
                 riskLevel = readyStep.riskLevel,
                 expectedOutcomeSummary = readyStep.expectedResult,
                 expectedPackageAfter = resolvedArgs["expected_package_after"],
@@ -223,7 +229,11 @@ class AgentExecutionLoop(
                         privacyRedactLogs = privacyRedactLogs,
                         approvedActionFingerprint = approvedFingerprint
                     ),
-                    settleDelayMs = if (proposal.requiresObservation) 150L else 0L,
+                    settleDelayMs = when {
+                        proposal.requiresObservation -> 200L
+                        isCrossAppUiStep -> 200L
+                        else -> 0L
+                    },
                     maxIterations = run.budgetLimits.maxIterations,
                     maxDurationMs = run.budgetLimits.maxDurationMs,
                     elapsedMsOverride = usage.elapsedMs
@@ -251,6 +261,7 @@ class AgentExecutionLoop(
                     decision = cpOutcome.decision,
                     usage = usage,
                     reobserveCounts = reobserveCounts,
+                    serviceRecoveryAttempts = serviceRecoveryAttempts,
                     isPauseRequested = isPauseRequested,
                     isCancelRequested = isCancelRequested
                 )) {
@@ -440,13 +451,24 @@ class AgentExecutionLoop(
                         continue
                     }
 
+                    val isDisconnectedServiceError = result is ToolExecutionResult.Failed &&
+                        result.errorType == com.example.domain.model.ToolErrorType.EXECUTION_FAILED &&
+                        (result.error.contains("binder", ignoreCase = true) ||
+                            result.error.contains("not connected", ignoreCase = true) ||
+                            result.error.contains("disconnected", ignoreCase = true))
                     val failVerification = when (result) {
-                        is ToolExecutionResult.MissingPermission -> AgentVerificationStatus.WAITING_FOR_PERMISSION
+                        is ToolExecutionResult.MissingPermission ->
+                            if (repeatedIdenticalFailure) AgentVerificationStatus.FAILED
+                            else AgentVerificationStatus.WAITING_FOR_PERMISSION
                         is ToolExecutionResult.NotImplemented -> AgentVerificationStatus.UNSUPPORTED
                         is ToolExecutionResult.Cancelled -> AgentVerificationStatus.CANCELLED
                         is ToolExecutionResult.Failed -> when (result.errorType) {
                             com.example.domain.model.ToolErrorType.PERMISSION_DENIED ->
-                                AgentVerificationStatus.WAITING_FOR_PERMISSION
+                                if (repeatedIdenticalFailure || isDisconnectedServiceError) {
+                                    AgentVerificationStatus.FAILED
+                                } else {
+                                    AgentVerificationStatus.WAITING_FOR_PERMISSION
+                                }
                             com.example.domain.model.ToolErrorType.UNSUPPORTED_OPERATION ->
                                 AgentVerificationStatus.UNSUPPORTED
                             com.example.domain.model.ToolErrorType.CANCELLED ->
@@ -463,8 +485,17 @@ class AgentExecutionLoop(
                             outcomeEval.rationale
                         else -> classified.message
                     }
+                    val failureEvidence = buildMap {
+                        putAll(startedStep.resultEvidence)
+                        if (isDisconnectedServiceError) {
+                            put("cp_blocker_type", "SERVICE_CONNECTION_DISCONNECTED")
+                        } else if (failVerification == AgentVerificationStatus.WAITING_FOR_PERMISSION) {
+                            put("cp_blocker_type", "MISSING_PERMISSION")
+                        }
+                    }
                     val failedStep = startedStep.copy(
                         status = AgentStepStatus.FAILED,
+                        resultEvidence = failureEvidence,
                         errorCategory = classified.category,
                         errorDetail = SecretRedactor.redact(failureMessage),
                         verificationStatus = failVerification,
@@ -543,6 +574,7 @@ class AgentExecutionLoop(
         decision: com.example.agent.control.AdmissionDecision,
         usage: com.example.domain.model.AgentBudgetUsage,
         reobserveCounts: MutableMap<String, Int>,
+        serviceRecoveryAttempts: MutableMap<String, Int>,
         isPauseRequested: () -> Boolean,
         isCancelRequested: () -> Boolean
     ): AdmissionRejectionOutcome {
@@ -604,17 +636,56 @@ class AgentExecutionLoop(
                 )
             }
             com.example.agent.control.AdmissionVerdict.BLOCKED_BY_CAPABILITY -> {
+                val capId = decision.metadata["capability_id"].orEmpty()
                 val capState = decision.metadata["capability_state"].orEmpty()
-                val verStatus = if (capState == "UNSUPPORTED") {
-                    AgentVerificationStatus.UNSUPPORTED
-                } else {
-                    AgentVerificationStatus.WAITING_FOR_PERMISSION
+                val isServiceConnection = capState == "NEEDS_SERVICE_CONNECTION" ||
+                    decision.metadata["is_service_connection"] == "true"
+                val isRepeatedBlocker = decision.metadata["repeated_permission_request"] == "true"
+
+                // When permission/setting is already enabled but the binder isn't connected yet,
+                // perform ONE bounded async wait/recovery before terminating honestly.
+                if (isServiceConnection && capId.isNotBlank() && (serviceRecoveryAttempts[capId] ?: 0) < 1) {
+                    serviceRecoveryAttempts[capId] = (serviceRecoveryAttempts[capId] ?: 0) + 1
+                    recordEvent(runId, "SERVICE_RECOVERY_CHECK", "Waiting briefly for $capId service binder connection before failing.")
+                    val recovered = controller.tryRecoverCapability(capId)
+                    if (recovered) {
+                        controller.clearPermissionBlockers(runId)
+                        agentRepository.upsertStep(startedStep.copy(status = AgentStepStatus.PENDING))
+                        recordEvent(runId, "SERVICE_RECOVERY_SUCCEEDED", "$capId service binder connected; continuing step ${readyStep.stepId}.")
+                        return AdmissionRejectionOutcome.Continue
+                    }
+                    recordEvent(runId, "SERVICE_RECOVERY_FAILED", "$capId remained disconnected after bounded reconnection check.")
+                }
+
+                val verStatus = when {
+                    capState == "UNSUPPORTED" -> AgentVerificationStatus.UNSUPPORTED
+                    isServiceConnection -> AgentVerificationStatus.FAILED
+                    isRepeatedBlocker -> AgentVerificationStatus.FAILED
+                    else -> AgentVerificationStatus.WAITING_FOR_PERMISSION
+                }
+                val blockerType = when {
+                    capState == "UNSUPPORTED" -> "UNSUPPORTED"
+                    isServiceConnection -> "SERVICE_CONNECTION_DISCONNECTED"
+                    isRepeatedBlocker -> "REPEATED_PERMISSION_BLOCKER"
+                    else -> "MISSING_PERMISSION"
+                }
+                val recoveryCode = when {
+                    isServiceConnection -> "SERVICE_DISCONNECTED_STOP"
+                    isRepeatedBlocker -> "REPEATED_PERMISSION_STOP"
+                    else -> "BLOCKED_BY_CAPABILITY"
                 }
                 val setupAction = decision.metadata["setup_action"]
-                val userMsg = if (!setupAction.isNullOrBlank() && !decision.reason.contains(setupAction, ignoreCase = true)) {
-                    "${decision.reason} Next step: $setupAction"
+                val baseMsg = when {
+                    isServiceConnection ->
+                        "Service enabled in Settings, but live binder remained disconnected after bounded check (not a missing permission): ${decision.reason}"
+                    isRepeatedBlocker ->
+                        "Stopped without re-requesting: ${decision.reason} (already requested once and still unavailable)."
+                    else -> decision.reason
+                }
+                val userMsg = if (!setupAction.isNullOrBlank() && !baseMsg.contains(setupAction, ignoreCase = true)) {
+                    "$baseMsg Next step: $setupAction"
                 } else {
-                    decision.reason
+                    baseMsg
                 }
                 val failure = emitStructuredFailure(
                     controller = controller,
@@ -622,13 +693,20 @@ class AgentExecutionLoop(
                     step = startedStep,
                     category = AgentErrorCategory.MISSING_CAPABILITY_OR_PERMISSION,
                     retryEligible = false,
-                    recoveryResult = "BLOCKED_BY_CAPABILITY",
+                    recoveryResult = recoveryCode,
                     userMessage = userMsg,
-                    diagnosticDetail = "capability_state=$capState rule=${decision.ruleId}"
+                    diagnosticDetail = "capability_id=$capId capability_state=$capState blocker_type=$blockerType repeated=$isRepeatedBlocker rule=${decision.ruleId}"
                 )
+                val evidence = buildMap {
+                    putAll(startedStep.resultEvidence)
+                    put("cp_blocker_type", blockerType)
+                    if (capId.isNotBlank()) put("cp_capability_id", capId)
+                    put("cp_capability_state", capState)
+                }
                 agentRepository.upsertStep(
                     startedStep.copy(
                         status = AgentStepStatus.FAILED,
+                        resultEvidence = evidence,
                         errorCategory = failure.category,
                         errorDetail = failure.userMessage,
                         verificationStatus = verStatus,

@@ -54,6 +54,7 @@ enum class ChatToolActionState {
     AWAITING_APPROVAL,
     RUNNING,
     SUCCEEDED,
+    NEEDS_USER_ACTION,
     FAILED,
     DENIED
 }
@@ -1027,8 +1028,13 @@ class ChatViewModel(
                     verifiedFlag == "false" -> "[Unverified] "
                     else -> ""
                 }
+                val actionState = if (requiresUser || verifiedFlag == "false") {
+                    ChatToolActionState.NEEDS_USER_ACTION
+                } else {
+                    ChatToolActionState.SUCCEEDED
+                }
                 Triple(
-                    ChatToolActionState.SUCCEEDED,
+                    actionState,
                     "$prefix${result.summary}",
                     result.output.filterKeys { !it.startsWith("_") }.entries.take(6)
                         .joinToString(" • ") { "${it.key}=${it.value}" }
@@ -1079,7 +1085,10 @@ class ChatViewModel(
         }
 
         // Persist redacted tool summary and request a concise follow-up response from the AI.
-        if (newState == ChatToolActionState.SUCCEEDED || newState == ChatToolActionState.FAILED) {
+        if (newState == ChatToolActionState.SUCCEEDED ||
+            newState == ChatToolActionState.NEEDS_USER_ACTION ||
+            newState == ChatToolActionState.FAILED
+        ) {
             val safeSummary = SecretRedactor.redact("$summary${detail?.let { " — $it" }.orEmpty()}")
             val existingMax = conversationRepository.getMessagesSnapshot(conversationId)
                 .maxOfOrNull { it.timestamp } ?: 0L

@@ -151,11 +151,15 @@ class ShizukuManager(
         return snapshot
     }
 
+    @Volatile
+    private var lastPermissionRequestAtMs: Long = 0L
+
     /**
      * Triggers the official Shizuku runtime permission prompt when available.
-     * Never throws if the binder disconnects mid-request.
+     * Never throws if the binder disconnects mid-request, never re-requests when
+     * already authorized, and deduplicates repeated requests after denial or cooldown.
      */
-    fun requestPermission(): Pair<Boolean, String> {
+    fun requestPermission(userInitiatedRetry: Boolean = false): Pair<Boolean, String> {
         val current = refreshStatus()
         return when (current.connectionState) {
             ShizukuConnectionState.NOT_INSTALLED ->
@@ -166,13 +170,23 @@ class ShizukuManager(
             ShizukuConnectionState.RUNNING_PRE_V11 ->
                 false to "Your Shizuku server is below v11. Update Shizuku to authorize NOVA."
             ShizukuConnectionState.AUTHORIZED_ADB,
-            ShizukuConnectionState.AUTHORIZED_ROOT ->
+            ShizukuConnectionState.AUTHORIZED_ROOT -> {
+                lastPermissionRequestAtMs = 0L
                 true to "Shizuku Enhanced Mode is already authorized (${current.accessMode.label})."
+            }
             ShizukuConnectionState.RUNNING_UNAUTHORIZED -> {
+                if (permissionDeniedOnce && !userInitiatedRetry) {
+                    return false to "Shizuku permission was previously denied. Open Shizuku settings to grant it explicitly instead of retrying automatically."
+                }
+                val now = clockFn()
+                if (!userInitiatedRetry && lastPermissionRequestAtMs > 0L && (now - lastPermissionRequestAtMs) < PERMISSION_REQUEST_COOLDOWN_MS) {
+                    return false to "Shizuku permission prompt is already pending. Respond to the prompt or wait before retrying."
+                }
                 val dispatched = runCatching {
                     backend.requestPermission(SHIZUKU_PERMISSION_REQUEST_CODE)
                 }.getOrDefault(false)
                 if (dispatched) {
+                    lastPermissionRequestAtMs = now
                     true to "Permission prompt sent to Shizuku."
                 } else {
                     refreshStatus(explicitError = "Failed to open Shizuku permission prompt.")
@@ -353,6 +367,7 @@ class ShizukuManager(
         const val SHIZUKU_PERMISSION_REQUEST_CODE = 9417
         const val MAX_RECONNECT_ATTEMPTS = 3
         const val DEFAULT_RECONNECT_DELAY_MS = 2_500L
+        const val PERMISSION_REQUEST_COOLDOWN_MS = 10_000L
 
         private val SAFE_GLOBAL_KEYS = listOf(
             "adb_enabled",

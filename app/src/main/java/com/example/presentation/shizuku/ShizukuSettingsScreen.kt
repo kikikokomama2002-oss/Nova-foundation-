@@ -139,7 +139,8 @@ fun ShizukuSettingsScreen(
             )
         }
         val needsPermission = state.capabilities.filter {
-            it.availability == CapabilityAvailability.REQUIRES_PERMISSION
+            it.availability == CapabilityAvailability.REQUIRES_PERMISSION ||
+                it.availability == CapabilityAvailability.AWAITING_CONNECTION
         }
         val restricted = state.capabilities.filter {
             it.availability in setOf(

@@ -227,6 +227,7 @@ class CrossAppWorkflowTool(
                             if (engine.isAccessibilityConnected) ToolErrorType.EXECUTION_FAILED else ToolErrorType.PERMISSION_DENIED
                         ManualInterventionReason.AMBIGUOUS_TARGET -> ToolErrorType.INVALID_ARGUMENTS
                         ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED -> engine.accessibilityUnavailableErrorType()
+                        ManualInterventionReason.ACCESSIBILITY_DISCONNECTED -> ToolErrorType.EXECUTION_FAILED
                         ManualInterventionReason.UNSUPPORTED_APP_FLOW -> ToolErrorType.UNSUPPORTED_OPERATION
                         else -> ToolErrorType.EXECUTION_FAILED
                     },
@@ -313,20 +314,55 @@ class CrossAppWorkflowTool(
                         }
                         else -> error("Unsupported automation step action \"$stepActionName\" at index $i.")
                     }
+                    val expectedTextAfter = obj.optString("expected_text_after").trim().ifEmpty { null }
+                    val stepDescription = obj.optString("description").trim().ifEmpty { uiAction.label }
+                    val isLastStep = i == array.length() - 1
+                    val isCommitAction = isConsequentialCommitStep(stepActionName, selector, stepDescription)
                     add(
                         UiAutomationStepSpec(
                             stepId = obj.optString("step_id").trim().ifEmpty { "step_${i + 1}" },
-                            description = obj.optString("description").trim().ifEmpty { uiAction.label },
+                            description = stepDescription,
                             action = uiAction,
                             expectedPackageAfter = obj.optString("expected_package_after").trim().ifEmpty { null },
-                            expectedTextAfter = obj.optString("expected_text_after").trim().ifEmpty { null },
+                            expectedTextAfter = expectedTextAfter,
                             allowCoordinateFallback = obj.optBoolean("allow_coordinate_fallback", false),
                             verifyTextEntered = stepActionName == "set_text",
-                            milestoneOnSuccess = if (i == array.length() - 1) WorkflowStage.FINAL_VERIFIED else WorkflowStage.DESTINATION_OPENED
+                            milestoneOnSuccess = if (isLastStep && (expectedTextAfter != null || isCommitAction)) {
+                                WorkflowStage.FINAL_VERIFIED
+                            } else {
+                                WorkflowStage.DESTINATION_OPENED
+                            }
                         )
                     )
                 }
             }
+        }
+
+        private val COMMIT_KEYWORD_REGEX = Regex(
+            "(?:^|[^a-zA-Z0-9])(send|save|submit|done|confirm|post|create|publish|share|apply)(?:$|[^a-zA-Z0-9])",
+            RegexOption.IGNORE_CASE
+        )
+
+        private fun isConsequentialCommitStep(
+            actionName: String,
+            selector: UiNodeSelector,
+            description: String
+        ): Boolean {
+            if (actionName == "scroll_forward" || actionName == "scroll_backward" ||
+                actionName == "focus" || actionName == "wait_for_screen" ||
+                actionName == "home" || actionName == "recents" || actionName == "back" ||
+                actionName == "set_text"
+            ) {
+                return false
+            }
+            val haystacks = listOfNotNull(
+                selector.exactText,
+                selector.containsText,
+                selector.contentDescription,
+                selector.resourceIdSuffix,
+                description
+            )
+            return haystacks.any { COMMIT_KEYWORD_REGEX.containsMatchIn(it) }
         }
     }
 }

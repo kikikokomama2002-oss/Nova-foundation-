@@ -110,6 +110,9 @@ class ShizukuEnvironmentTool(
                 val permNames = specs.filter {
                     it.availability == CapabilityAvailability.REQUIRES_PERMISSION
                 }.joinToString(", ") { it.title }
+                val awaitingConnNames = specs.filter {
+                    it.availability == CapabilityAvailability.AWAITING_CONNECTION
+                }.joinToString(", ") { it.title }
                 val execSource = if (snap.isAuthorized) {
                     "Capability Registry (${snap.accessMode.label} active)"
                 } else {
@@ -136,6 +139,9 @@ class ShizukuEnvironmentTool(
                         put("available_now", availNames.ifBlank { "none" })
                         put("needs_shizuku", shizukuNames.ifBlank { "none" })
                         put("needs_permission", permNames.ifBlank { "none" })
+                        if (awaitingConnNames.isNotBlank()) {
+                            put("awaiting_connection", awaitingConnNames)
+                        }
                         put(ExecutionMethod.EVIDENCE_KEY, execSource)
                         put(ExecutionMethod.VERIFIED_KEY, "true")
                     }

@@ -92,7 +92,11 @@ class CrossAppExecutionEngine(
                     targetComponent = null,
                     chooserBypassed = false,
                     manualInterventionRequired = true,
-                    manualInterventionReason = ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED,
+                    manualInterventionReason = if (uiAutomationBridge.isEnabledInSettings) {
+                        ManualInterventionReason.ACCESSIBILITY_DISCONNECTED
+                    } else {
+                        ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
+                    },
                     remainingUserAction = uiAutomationBridge.getServiceStatus().detailMessage,
                     verified = false,
                     summary = "Accessibility-only execution blocked: $reason",
@@ -225,9 +229,15 @@ class CrossAppExecutionEngine(
             }
         }
 
-        // 3. Generic TARGETED_INTENT fallback bypassing Share Sheet chooser for arbitrary apps
-        if (request.capability == CrossAppCapability.CREATE_NOTE ||
-            request.capability == CrossAppCapability.SHARE_TEXT
+        // 3. Generic TARGETED_INTENT fallback bypassing Share Sheet chooser for arbitrary apps.
+        // Never overwrite an adapter failure that already entered Accessibility automation.
+        val adapterRanUiAutomation = lastMeaningfulAdapterFailure?.let {
+            it.uiTransitions.isNotEmpty() || it.selectedStrategy == ExecutionStrategy.ACCESSIBILITY_AUTOMATION
+        } == true
+        if (!adapterRanUiAutomation && (
+                request.capability == CrossAppCapability.CREATE_NOTE ||
+                    request.capability == CrossAppCapability.SHARE_TEXT
+                )
         ) {
             val targeted = tryGenericTargetedShare(request)
             if (targeted != null) {
@@ -364,10 +374,12 @@ class CrossAppExecutionEngine(
                 targetComponent = null,
                 chooserBypassed = false,
                 manualInterventionRequired = true,
-                manualInterventionReason = if (!uiAutomationBridge.isServiceConnected) {
-                    ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
-                } else {
-                    ManualInterventionReason.UNSUPPORTED_APP_FLOW
+                manualInterventionReason = when {
+                    !uiAutomationBridge.isServiceConnected && uiAutomationBridge.isEnabledInSettings ->
+                        ManualInterventionReason.ACCESSIBILITY_DISCONNECTED
+                    !uiAutomationBridge.isServiceConnected ->
+                        ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
+                    else -> ManualInterventionReason.UNSUPPORTED_APP_FLOW
                 },
                 remainingUserAction = "Select your destination app in the Android Share Sheet and confirm saving.",
                 verified = false,
@@ -389,11 +401,19 @@ class CrossAppExecutionEngine(
         }
 
         val finalReason = when {
+            !uiAutomationBridge.isServiceConnected && uiAutomationBridge.isEnabledInSettings ->
+                ManualInterventionReason.ACCESSIBILITY_DISCONNECTED
             !uiAutomationBridge.isServiceConnected -> ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
             shizukuStatus?.isAuthorized != true -> ManualInterventionReason.SHIZUKU_NOT_AUTHORIZED
             else -> ManualInterventionReason.UNSUPPORTED_APP_FLOW
         }
         val targetLabel = request.targetAppQuery ?: request.targetPackage ?: request.capability.label
+        val nextAction = when (finalReason) {
+            ManualInterventionReason.ACCESSIBILITY_DISCONNECTED ->
+                "NOVA Accessibility is already enabled in Settings, but its binder is disconnected. Wait briefly or toggle it off and back on, or re-run with allow_share_sheet=true."
+            else ->
+                "Enable optional Accessibility automation or re-run with allow_share_sheet=true to pick an app manually."
+        }
         return CrossAppExecutionResult(
             success = false,
             stage = WorkflowStage.BLOCKED,
@@ -406,7 +426,7 @@ class CrossAppExecutionEngine(
             chooserBypassed = false,
             manualInterventionRequired = true,
             manualInterventionReason = finalReason,
-            remainingUserAction = "Enable optional Accessibility automation or re-run with allow_share_sheet=true to pick an app manually.",
+            remainingUserAction = nextAction,
             verified = false,
             summary = "Could not complete ${request.capability.label} for \"$targetLabel\" without user handoff.",
             contentPreview = textPayload.take(240).ifBlank { null },
@@ -448,10 +468,12 @@ class CrossAppExecutionEngine(
             targetComponent = comp.flattenToShortString(),
             chooserBypassed = true,
             manualInterventionRequired = true,
-            manualInterventionReason = if (!uiAutomationBridge.isServiceConnected) {
-                ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
-            } else {
-                ManualInterventionReason.UNSUPPORTED_APP_FLOW
+            manualInterventionReason = when {
+                !uiAutomationBridge.isServiceConnected && uiAutomationBridge.isEnabledInSettings ->
+                    ManualInterventionReason.ACCESSIBILITY_DISCONNECTED
+                !uiAutomationBridge.isServiceConnected ->
+                    ManualInterventionReason.ACCESSIBILITY_NOT_ENABLED
+                else -> ManualInterventionReason.UNSUPPORTED_APP_FLOW
             },
             remainingUserAction = "Finish and confirm inside ${app.appName}.",
             verified = false,

@@ -91,6 +91,7 @@ enum class CapabilityAvailability(val label: String, val isUsableNow: Boolean) {
     REQUIRES_SHIZUKU_INSTALL("Install Shizuku", false),
     REQUIRES_SHIZUKU_START("Start Shizuku", false),
     REQUIRES_SHIZUKU_AUTH("Authorize Shizuku", false),
+    AWAITING_CONNECTION("Awaiting Connection", false),
     RESTRICTED_BY_POLICY("Restricted (Policy)", false),
     UNSUPPORTED("Unsupported", false)
 }

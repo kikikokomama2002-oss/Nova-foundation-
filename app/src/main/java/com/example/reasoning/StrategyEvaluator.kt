@@ -142,10 +142,16 @@ class StrategyEvaluator(
         if (rejectionReason == null && missingTools.isNotEmpty()) {
             rejectionReason = "Unregistered tool(s): ${missingTools.joinToString(", ")}"
         }
-        val missingPerms = candidate.proposedToolIds
+        val requiredPerms = candidate.proposedToolIds
             .flatMap { id -> toolMap[id]?.requiredPermissionIds.orEmpty() }
-            .filter { permId -> permId != "package_visibility" && permMap[permId] != PermissionStatus.GRANTED }
+            .filter { permId -> permId != "package_visibility" }
             .distinct()
+        val awaitingConnectionPerms = requiredPerms.filter { permId ->
+            permId == "accessibility" && permMap[permId] == PermissionStatus.NOT_CONFIGURED
+        }
+        val missingPerms = requiredPerms.filter { permId ->
+            permId !in awaitingConnectionPerms && permMap[permId] != PermissionStatus.GRANTED
+        }
 
         // Prohibited / restricted tool checks
         val restrictedTools = candidate.proposedToolIds.mapNotNull { toolMap[it] }
@@ -172,6 +178,7 @@ class StrategyEvaluator(
         val capabilityFit = when {
             missingTools.isNotEmpty() -> 0
             missingPerms.isNotEmpty() -> 45
+            awaitingConnectionPerms.isNotEmpty() -> 55
             restrictedTools.isNotEmpty() -> 25
             else -> 95
         }
@@ -218,6 +225,7 @@ class StrategyEvaluator(
 
         val tradeoffNote = buildString {
             if (missingPerms.isNotEmpty()) append("Missing permissions: ${missingPerms.joinToString(", ")}. ")
+            if (awaitingConnectionPerms.isNotEmpty()) append("Enabled but awaiting live service connection: ${awaitingConnectionPerms.joinToString(", ")}. ")
             if (lessonConflict != null) append("Prior failure lesson noted (${lessonConflict.title}). ")
             if (candidate.requiresApproval) append("Requires user confirmation before side effects.")
             if (isEmpty()) append("Balanced capability fit, safety, and efficiency.")

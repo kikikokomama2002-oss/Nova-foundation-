@@ -14,6 +14,10 @@ import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicLong
@@ -47,6 +51,7 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
         super.onServiceConnected()
         lastActionError = null
         activeRef.set(this)
+        _connectionStateFlow.value = AccessibilityConnectionState.CONNECTED
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -60,19 +65,32 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
 
     override fun onInterrupt() {
         lastActionError = "AccessibilityService interrupted by Android system."
+        _connectionStateFlow.value = AccessibilityConnectionState.TEMPORARILY_DISCONNECTED
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         clearNodeRegistry()
         lastActionError = "AccessibilityService unbound by Android system."
-        activeRef.compareAndSet(this, null)
+        if (activeRef.compareAndSet(this, null)) {
+            _connectionStateFlow.value = if (isServiceEnabledInSettings(this)) {
+                AccessibilityConnectionState.TEMPORARILY_DISCONNECTED
+            } else {
+                AccessibilityConnectionState.DISABLED_IN_SETTINGS
+            }
+        }
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         clearNodeRegistry()
         lastActionError = "AccessibilityService destroyed."
-        activeRef.compareAndSet(this, null)
+        if (activeRef.compareAndSet(this, null)) {
+            _connectionStateFlow.value = if (isServiceEnabledInSettings(this)) {
+                AccessibilityConnectionState.TEMPORARILY_DISCONNECTED
+            } else {
+                AccessibilityConnectionState.DISABLED_IN_SETTINGS
+            }
+        }
         super.onDestroy()
     }
 
@@ -425,15 +443,93 @@ class NovaAccessibilityService : AccessibilityService(), UiAutomationDriver {
         }
     }
 
+    enum class AccessibilityConnectionState {
+        UNKNOWN,
+        NOT_REGISTERED,
+        DISABLED_IN_SETTINGS,
+        ENABLED_AWAITING_BINDER,
+        CONNECTED,
+        TEMPORARILY_DISCONNECTED
+    }
+
     companion object {
         private const val MAX_TREE_DEPTH = 30
         private const val MAX_CHILDREN_PER_NODE = 60
         private const val MAX_PARENT_HOPS = 10
         private const val GESTURE_TIMEOUT_MS = 1_500L
+        const val DEFAULT_BINDER_POLL_ATTEMPTS = 3
+        const val DEFAULT_BINDER_POLL_DELAY_MS = 250L
 
         private val activeRef = AtomicReference<NovaAccessibilityService?>(null)
+        private val _connectionStateFlow = MutableStateFlow(AccessibilityConnectionState.UNKNOWN)
+        val connectionStateFlow: StateFlow<AccessibilityConnectionState> = _connectionStateFlow.asStateFlow()
 
         fun activeInstance(): NovaAccessibilityService? = activeRef.get()
+
+        /**
+         * Refreshes and publishes the live Accessibility connection state without
+         * conflating enabled-but-disconnected with a missing Android permission.
+         */
+        fun refreshConnectionState(context: Context): AccessibilityConnectionState {
+            val state = when {
+                !isServiceDeclared(context) -> AccessibilityConnectionState.NOT_REGISTERED
+                activeRef.get() != null -> AccessibilityConnectionState.CONNECTED
+                isServiceEnabledInSettings(context) -> {
+                    if (_connectionStateFlow.value == AccessibilityConnectionState.TEMPORARILY_DISCONNECTED) {
+                        AccessibilityConnectionState.TEMPORARILY_DISCONNECTED
+                    } else {
+                        AccessibilityConnectionState.ENABLED_AWAITING_BINDER
+                    }
+                }
+                else -> AccessibilityConnectionState.DISABLED_IN_SETTINGS
+            }
+            _connectionStateFlow.value = state
+            return state
+        }
+
+        /**
+         * Bounded async wait for a live binder connection ONLY when Accessibility is already
+         * declared and enabled in Settings. Returns immediately if connected, undeclared, or disabled.
+         */
+        suspend fun awaitBinderConnection(
+            isDeclared: () -> Boolean,
+            isEnabledInSettings: () -> Boolean,
+            isConnected: () -> Boolean,
+            maxPollAttempts: Int = DEFAULT_BINDER_POLL_ATTEMPTS,
+            pollDelayMs: Long = DEFAULT_BINDER_POLL_DELAY_MS,
+            delayFn: (suspend (Long) -> Unit)? = null
+        ): Boolean {
+            if (!isDeclared()) return false
+            if (isConnected()) return true
+            if (!isEnabledInSettings()) return false
+            val attempts = maxPollAttempts.coerceIn(1, 5)
+            repeat(attempts) { attempt ->
+                if (attempt > 0 && pollDelayMs > 0L) {
+                    if (delayFn != null) delayFn(pollDelayMs) else delay(pollDelayMs)
+                }
+                if (isConnected()) return true
+                if (!isEnabledInSettings()) return false
+            }
+            return isConnected()
+        }
+
+        suspend fun awaitBinderConnection(
+            context: Context,
+            maxPollAttempts: Int = DEFAULT_BINDER_POLL_ATTEMPTS,
+            pollDelayMs: Long = DEFAULT_BINDER_POLL_DELAY_MS,
+            delayFn: (suspend (Long) -> Unit)? = null
+        ): Boolean {
+            val connected = awaitBinderConnection(
+                isDeclared = { isServiceDeclared(context) },
+                isEnabledInSettings = { isServiceEnabledInSettings(context) },
+                isConnected = { activeRef.get() != null },
+                maxPollAttempts = maxPollAttempts,
+                pollDelayMs = pollDelayMs,
+                delayFn = delayFn
+            )
+            refreshConnectionState(context)
+            return connected
+        }
 
         /**
          * Honestly verifies whether NovaAccessibilityService is actually declared in the APK manifest.

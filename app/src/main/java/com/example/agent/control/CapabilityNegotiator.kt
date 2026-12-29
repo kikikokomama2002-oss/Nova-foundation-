@@ -1,11 +1,13 @@
 package com.example.agent.control
 
 import com.example.automation.AccessibilityUiAutomationBridge
+import com.example.automation.NovaAccessibilityService
 import com.example.domain.model.PermissionStatus
 import com.example.domain.model.PermissionType
 import com.example.domain.repository.PermissionRepository
 import com.example.shizuku.ShizukuConnectionState
 import com.example.shizuku.ShizukuManager
+import kotlinx.coroutines.delay
 
 /**
  * Explicit runtime capability states distinguishing granted permissions,
@@ -44,8 +46,17 @@ data class RuntimeCapabilitySnapshot(
     val androidApiLevel: Int,
     val capturedAtMs: Long = System.currentTimeMillis()
 ) {
-    fun assessmentForTool(toolId: String): CapabilityAssessment? = when (toolId) {
+    fun assessmentForTool(toolId: String, arguments: Map<String, String> = emptyMap()): CapabilityAssessment? = when (toolId) {
         "ui_automation" -> accessibility
+        "cross_app_workflow" -> {
+            val action = arguments["action"]?.trim()?.lowercase().orEmpty()
+            val capability = arguments["capability"]?.trim()?.uppercase().orEmpty()
+            val needsA11y = action == "send_message" ||
+                (action == "execute_strategy" && capability == "SEND_MESSAGE") ||
+                arguments["accessibility_only"].equals("true", ignoreCase = true) ||
+                !arguments["automation_steps_json"].isNullOrBlank()
+            if (needsA11y) accessibility else null
+        }
         "shizuku_status", "shizuku_environment", "shizuku_package_inspect" -> shizuku
         "file_management" -> safStorage
         "notifications" -> notifications
@@ -63,6 +74,12 @@ data class RuntimeCapabilitySnapshot(
  */
 interface CapabilityNegotiator {
     fun assess(): RuntimeCapabilitySnapshot
+
+    /**
+     * Attempts a bounded recovery when a capability is already permitted/enabled in Settings
+     * but its live service binder is not yet connected. Never requests user permissions.
+     */
+    suspend fun tryRecoverServiceConnection(capabilityId: String): Boolean = false
 }
 
 class NovaRuntimeCapabilityNegotiator(
@@ -70,8 +87,27 @@ class NovaRuntimeCapabilityNegotiator(
     private val shizukuManager: ShizukuManager?,
     private val permissionRepository: PermissionRepository?,
     private val apiLevelProvider: () -> Int = { android.os.Build.VERSION.SDK_INT },
-    private val clockFn: () -> Long = { System.currentTimeMillis() }
+    private val clockFn: () -> Long = { System.currentTimeMillis() },
+    private val delayFn: (suspend (Long) -> Unit)? = null,
+    private val binderPollAttempts: Int = NovaAccessibilityService.DEFAULT_BINDER_POLL_ATTEMPTS,
+    private val binderPollDelayMs: Long = NovaAccessibilityService.DEFAULT_BINDER_POLL_DELAY_MS
 ) : CapabilityNegotiator {
+
+    override suspend fun tryRecoverServiceConnection(capabilityId: String): Boolean {
+        if (capabilityId != "accessibility") return false
+        val bridge = uiAutomationBridge ?: return false
+        val status = bridge.getServiceStatus()
+        if (!status.isServiceRegistered || !status.isPermissionEnabled) return false
+        if (status.isServiceConnected) return true
+        return NovaAccessibilityService.awaitBinderConnection(
+            isDeclared = { bridge.isServiceDeclared },
+            isEnabledInSettings = { bridge.isEnabledInSettings },
+            isConnected = { bridge.isServiceConnected },
+            maxPollAttempts = binderPollAttempts,
+            pollDelayMs = binderPollDelayMs,
+            delayFn = delayFn
+        )
+    }
 
     override fun assess(): RuntimeCapabilitySnapshot {
         val perms = runCatching { permissionRepository?.checkAllPermissions().orEmpty() }

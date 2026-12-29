@@ -164,12 +164,18 @@ class SystemPermissionRepository(
                     a11yEnabled -> "Registered and enabled in Settings, awaiting live binder connection."
                     else -> "Registered in this APK, disabled in Android Accessibility Settings."
                 },
-                settingsActionAvailable = true,
-                settingsActionLabel = "Open Accessibility Settings",
+                settingsActionAvailable = !a11yConnected && a11yDeclared,
+                settingsActionLabel = when {
+                    !a11yDeclared -> "Not Registered"
+                    a11yConnected -> "Connected"
+                    a11yEnabled -> "Reconnect / Settings"
+                    else -> "Open Accessibility Settings"
+                },
                 dependentToolIds = listOf("ui_automation", "cross_app_workflow"),
                 limitationNote = when {
                     !a11yDeclared -> "This APK does not contain the registered NovaAccessibilityService component."
                     a11yConnected -> "Apps using FLAG_SECURE or non-accessible canvases may limit inspection. Sensitive actions remain confirmation-gated."
+                    a11yEnabled -> "Permission is already enabled in Settings — Android has not connected the service binder yet. Wait briefly or toggle \"NOVA UI Automation\" off and back on only if it stays disconnected."
                     else -> "Enable \"NOVA UI Automation\" in Android Settings → Accessibility to activate."
                 }
             ),
