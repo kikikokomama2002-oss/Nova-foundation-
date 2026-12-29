@@ -111,6 +111,13 @@ enum class NovaDestination(
         subtitle = "Enhanced Mode",
         selectedIcon = Icons.Filled.Security,
         unselectedIcon = Icons.Outlined.Security
+    ),
+    SKYDIVING(
+        route = "skydiving",
+        label = "Skydiving",
+        subtitle = "Voice Screen Control",
+        selectedIcon = Icons.Filled.GraphicEq,
+        unselectedIcon = Icons.Outlined.GraphicEq
     );
 
     companion object {

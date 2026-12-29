@@ -103,6 +103,7 @@ import com.example.tools.intelligence.ToolSelectionEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -364,6 +365,57 @@ class NovaAppContainer(context: Context) {
         memoryRepository = memoryRepository,
         longTermMemoryManager = longTermMemoryManager
     )
+
+    // SKYDIVING — voice-controlled screen interaction integrated with existing Accessibility & AI stack
+    val skydivingVoiceController: com.example.skydiving.SkydivingVoiceController =
+        com.example.skydiving.AndroidSkydivingVoiceController(appContext)
+    val skydivingScreenObserver: com.example.skydiving.SkydivingScreenObserver =
+        com.example.skydiving.SkydivingScreenObserver(
+            bridge = accessibilityUiAutomationBridge,
+            ownPackageName = appContext.packageName
+        )
+    val skydivingCommandEngine: com.example.skydiving.SkydivingCommandEngine =
+        com.example.skydiving.SkydivingCommandEngine(
+            aiPlanner = com.example.skydiving.NovaProviderSkydivingAiPlanner(
+                providerFactory = aiProviderFactory,
+                credentialRepository = credentialRepository,
+                configProvider = { preferencesRepository.preferencesFlow.first().aiConfig }
+            )
+        )
+    val skydivingSessionManager: com.example.skydiving.SkydivingSessionManager =
+        com.example.skydiving.SkydivingSessionManager(
+            observer = skydivingScreenObserver,
+            voiceController = skydivingVoiceController,
+            commandEngine = skydivingCommandEngine,
+            appLauncher = com.example.skydiving.SkydivingSessionManager.createAndroidAppLauncher(
+                context = appContext,
+                appDiscoveryEngine = appDiscoveryEngine
+            ),
+            driverProvider = { accessibilityUiAutomationBridge.currentDriver() },
+            capabilityProvider = {
+                val aiCfg = preferencesRepository.preferencesFlow.first().aiConfig
+                val resolved = runCatching {
+                    aiProviderFactory.resolveAgentTarget(aiCfg, credentialRepository)
+                }.getOrNull()
+                val aiReady = resolved != null && (!resolved.requiresApiKey || !resolved.apiKey.isNullOrBlank())
+                com.example.skydiving.SkydivingSessionManager.inspectAndroidCapabilities(
+                    context = appContext,
+                    bridge = accessibilityUiAutomationBridge,
+                    voiceController = skydivingVoiceController,
+                    aiConfigured = aiReady,
+                    aiProviderLabel = resolved?.displayProviderName ?: "Local Command Mode"
+                )
+            },
+            speechRateProvider = { preferencesRepository.preferencesFlow.first().voiceSettings.ttsSpeechRate },
+            languageCodeProvider = { preferencesRepository.preferencesFlow.first().voiceSettings.languageCode }
+        ).also { manager ->
+            manager.onStartOverlayRequested = {
+                com.example.skydiving.SkydivingOverlayService.start(appContext)
+            }
+            manager.onStopOverlayRequested = {
+                com.example.skydiving.SkydivingOverlayService.stop(appContext)
+            }
+        }
 
     init {
         runCatching { shizukuManager.initialize() }

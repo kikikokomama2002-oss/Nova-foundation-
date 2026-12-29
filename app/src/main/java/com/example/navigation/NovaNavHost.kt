@@ -382,6 +382,15 @@ fun NovaNavShell(
                                 onBack = { navController.popBackStack() }
                             )
                         }
+
+                        composable(NovaDestination.SKYDIVING.route) {
+                            val vm: com.example.presentation.skydiving.SkydivingViewModel = viewModel(factory = factory)
+                            com.example.presentation.skydiving.SkydivingScreen(
+                                viewModel = vm,
+                                onBack = { navController.popBackStack() },
+                                onOpenPermissions = { navigateTo(NovaDestination.PERMISSIONS) }
+                            )
+                        }
                     }
                 }
             }
@@ -408,7 +417,7 @@ fun NovaNavShell(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(modifier = Modifier.height(4.dp))
-                val items = listOf(NovaDestination.CHAT) + NovaDestination.nineMainSections.filter {
+                val items = listOf(NovaDestination.SKYDIVING, NovaDestination.CHAT) + NovaDestination.nineMainSections.filter {
                     it != NovaDestination.HOME
                 } + listOf(NovaDestination.SHIZUKU)
                 items.chunked(2).forEach { pair ->

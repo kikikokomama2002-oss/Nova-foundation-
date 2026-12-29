@@ -120,11 +120,7 @@ fun HomeScreen(
                         onSubmitCommand(command)
                     },
                     onMicPlaceholder = {
-                        scope.launch {
-                            snackbarHostState.showSnackbar(
-                                "Voice capture is planned for a future phase. Configure preferences in Voice."
-                            )
-                        }
+                        onNavigate(NovaDestination.SKYDIVING)
                     }
                 )
             }
@@ -257,12 +253,12 @@ fun HomeScreen(
                         onClick = { onNavigate(NovaDestination.PERMISSIONS) }
                     )
                     QuickActionTile(
-                        title = "Voice",
+                        title = "Skydiving",
                         icon = Icons.Outlined.GraphicEq,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("quick_action_voice"),
-                        onClick = { onNavigate(NovaDestination.VOICE) }
+                        onClick = { onNavigate(NovaDestination.SKYDIVING) }
                     )
                 }
             }
@@ -564,8 +560,8 @@ private fun CommandInputBar(
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.Mic,
-                        contentDescription = stringResource(R.string.cd_voice_placeholder),
-                        tint = MaterialTheme.colorScheme.secondary,
+                        contentDescription = stringResource(R.string.cd_open_skydiving),
+                        tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(20.dp)
                     )
                 }

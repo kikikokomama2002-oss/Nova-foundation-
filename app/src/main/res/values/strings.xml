@@ -44,4 +44,25 @@
     <string name="message_copied">Copied</string>
     <string name="cd_copy_message">Copy agent message</string>
     <string name="cd_message_copied">Message copied to clipboard</string>
+    <string name="nav_skydiving">Skydiving</string>
+    <string name="skydiving_title">SKYDIVING</string>
+    <string name="skydiving_subtitle">Voice-controlled screen interaction</string>
+    <string name="skydiving_notification_channel_name">SKYDIVING Session</string>
+    <string name="skydiving_notification_channel_desc">Shows when NOVA SKYDIVING voice and screen control is active.</string>
+    <string name="skydiving_notification_title">SKYDIVING is active</string>
+    <string name="skydiving_action_pause">Pause</string>
+    <string name="skydiving_action_resume">Resume</string>
+    <string name="skydiving_action_stop">Stop</string>
+    <string name="skydiving_action_listen">Listen</string>
+    <string name="skydiving_cd_mark">SKYDIVING status marker. Tap to toggle response or drag to move.</string>
+    <string name="skydiving_cd_mic">Start or stop listening</string>
+    <string name="skydiving_cd_interrupt">Interrupt speech</string>
+    <string name="skydiving_cd_pause">Pause SKYDIVING</string>
+    <string name="skydiving_cd_resume">Resume SKYDIVING</string>
+    <string name="skydiving_cd_stop">Stop SKYDIVING</string>
+    <string name="skydiving_cd_dismiss_response">Minimize response panel</string>
+    <string name="skydiving_cd_expand_response">Show response panel</string>
+    <string name="skydiving_cd_authorize">Approve action</string>
+    <string name="skydiving_cd_deny">Cancel action</string>
+    <string name="cd_open_skydiving">Open SKYDIVING voice screen control</string>
 </resources>

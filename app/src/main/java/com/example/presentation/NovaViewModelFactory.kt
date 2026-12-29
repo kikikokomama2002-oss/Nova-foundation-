@@ -144,6 +144,11 @@ class NovaViewModelFactory(
                 capabilityManager = container.deviceCapabilityManager
             ) as T
 
+            modelClass.isAssignableFrom(com.example.presentation.skydiving.SkydivingViewModel::class.java) ->
+                com.example.presentation.skydiving.SkydivingViewModel(
+                    sessionManager = container.skydivingSessionManager
+                ) as T
+
             else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
         }
     }
