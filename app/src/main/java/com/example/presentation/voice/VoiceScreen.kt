@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +47,7 @@ private val supportedVoiceLocales = listOf(
 fun VoiceScreen(
     viewModel: VoiceViewModel,
     onBack: () -> Unit,
+    onOpenSkydiving: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val settings by viewModel.voiceSettings.collectAsStateWithLifecycle()
@@ -58,7 +60,7 @@ fun VoiceScreen(
     ) {
         NovaTopBar(
             title = "Voice",
-            subtitle = "Speech & TTS Configuration • Phase 2",
+            subtitle = "Speech & TTS Preferences",
             onBack = onBack,
             modifier = Modifier.widthIn(max = 760.dp)
         )
@@ -72,9 +74,22 @@ fun VoiceScreen(
         ) {
             item {
                 PhaseNoticeBanner(
-                    text = "Voice capture, wake-word detection, and automated TTS playback are outside Phase 1. Your preferences are saved locally in DataStore for Phase 2.",
-                    tone = StatusTone.WARNING
+                    text = "Live voice-controlled screen interaction is now available in SKYDIVING. Changes below update your saved speech language and TTS speed used by SKYDIVING.",
+                    tone = StatusTone.ACCENT
                 )
+            }
+
+            if (onOpenSkydiving != null) {
+                item {
+                    Button(
+                        onClick = onOpenSkydiving,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("voice_open_skydiving_button")
+                    ) {
+                        Text("Open SKYDIVING")
+                    }
+                }
             }
 
             item {
@@ -89,12 +104,12 @@ fun VoiceScreen(
                         Column {
                             Text("Speech Input", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Microphone permission not requested in Phase 1",
+                                "Powered by Android SpeechRecognizer inside SKYDIVING",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        StatusPill(label = "Inactive", tone = StatusTone.WARNING)
+                        StatusPill(label = "Available", tone = StatusTone.SUCCESS)
                     }
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(
@@ -105,14 +120,14 @@ fun VoiceScreen(
                         Column {
                             Text("Text-to-Speech (TTS)", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "Playback pipeline deferred to Phase 2",
+                                "Spoken responses and barge-in interruption active in SKYDIVING",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         StatusPill(
-                            label = if (settings.ttsEnabled) "Standby" else "Disabled",
-                            tone = StatusTone.NEUTRAL
+                            label = if (settings.ttsEnabled) "Enabled" else "Disabled",
+                            tone = if (settings.ttsEnabled) StatusTone.SUCCESS else StatusTone.NEUTRAL
                         )
                     }
                 }
@@ -160,8 +175,8 @@ fun VoiceScreen(
                     SectionHeader(title = "Interaction Preferences")
                     Spacer(modifier = Modifier.height(8.dp))
                     VoiceToggleRow(
-                        title = "Enable TTS responses (Phase 2)",
-                        subtitle = "Speak assistant answers aloud when voice mode is built",
+                        title = "Enable TTS responses",
+                        subtitle = "Speak SKYDIVING results aloud (say \"be quiet\" to interrupt)",
                         checked = settings.ttsEnabled,
                         onCheckedChange = viewModel::setTtsEnabled
                     )

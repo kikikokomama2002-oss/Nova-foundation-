@@ -89,6 +89,46 @@ class SkydivingSessionManager(
         updateState { it.copy(isOverlayShowing = showing) }
     }
 
+    fun reportOverlayUnavailable(reason: String) {
+        updateState {
+            it.copy(
+                isOverlayShowing = false,
+                blockerMessage = it.blockerMessage ?: reason,
+                responseText = if (it.responseText.isBlank()) reason else it.responseText
+            )
+        }
+    }
+
+    fun reportMicPermissionDenied(permanentlyDenied: Boolean = false) {
+        val msg = if (permanentlyDenied) {
+            "Microphone permission was denied. Open App Info to enable Microphone access for SKYDIVING."
+        } else {
+            "Microphone permission is required to start SKYDIVING. Tap Grant to allow it."
+        }
+        updateState {
+            it.copy(
+                sessionState = SkydivingSessionState.BLOCKED,
+                statusLine = "Microphone needed",
+                responseText = msg,
+                blockerMessage = msg,
+                verificationStatus = SkydivingVerificationStatus.BLOCKED
+            )
+        }
+    }
+
+    suspend fun refreshScreenObservation(): SkydivingObservationResult {
+        val obs = observer.observe(previous = _uiState.value.currentScreen)
+        updateState {
+            it.copy(
+                currentScreen = obs.summary,
+                observationStatus = obs.status,
+                observationMessage = obs.message,
+                statusLine = if (it.sessionState.isRunning) it.statusLine else obs.status.label
+            )
+        }
+        return obs
+    }
+
     fun setContinuousListening(enabled: Boolean) {
         updateState { it.copy(continuousListening = enabled) }
     }
@@ -138,6 +178,20 @@ class SkydivingSessionManager(
                 it.copy(
                     sessionState = SkydivingSessionState.BLOCKED,
                     statusLine = "Action blocked",
+                    responseText = msg,
+                    blockerMessage = msg,
+                    verificationStatus = SkydivingVerificationStatus.BLOCKED
+                )
+            }
+            return false
+        }
+
+        if (!caps.speechRecognizerAvailable) {
+            val msg = "No speech recognition service is available on this device."
+            updateState {
+                it.copy(
+                    sessionState = SkydivingSessionState.BLOCKED,
+                    statusLine = "Speech recognizer missing",
                     responseText = msg,
                     blockerMessage = msg,
                     verificationStatus = SkydivingVerificationStatus.BLOCKED
@@ -196,19 +250,7 @@ class SkydivingSessionManager(
             onStartOverlayRequested?.invoke()
         }
 
-        if (caps.speechRecognizerAvailable) {
-            startListeningTurn()
-        } else {
-            updateState {
-                it.copy(
-                    sessionState = SkydivingSessionState.BLOCKED,
-                    statusLine = "Speech recognizer missing",
-                    responseText = "No speech recognition service is available on this device.",
-                    blockerMessage = "No speech recognition service is available on this device.",
-                    verificationStatus = SkydivingVerificationStatus.BLOCKED
-                )
-            }
-        }
+        startListeningTurn()
         return true
     }
 
@@ -234,7 +276,34 @@ class SkydivingSessionManager(
      */
     suspend fun resumeSession() {
         consecutiveQuietCycles = 0
+        val caps = refreshCapabilities()
+        if (!caps.recordAudioGranted) {
+            reportMicPermissionDenied()
+            return
+        }
+        if (!caps.speechRecognizerAvailable) {
+            val msg = "No speech recognition service is available on this device."
+            updateState {
+                it.copy(
+                    sessionState = SkydivingSessionState.BLOCKED,
+                    statusLine = "Speech recognizer missing",
+                    responseText = msg,
+                    blockerMessage = msg,
+                    verificationStatus = SkydivingVerificationStatus.BLOCKED
+                )
+            }
+            return
+        }
         val obs = observer.observe(previous = _uiState.value.currentScreen)
+        val a11yBlocker = if (caps.canObserveAndInteract) {
+            null
+        } else {
+            when {
+                !caps.accessibilityDeclared -> "AccessibilityService is missing in this build."
+                !caps.accessibilityEnabledInSettings -> "Enable NOVA UI Automation in Accessibility Settings for screen control."
+                else -> "Accessibility is enabled in Settings, but the live binder is disconnected."
+            }
+        }
         updateState {
             it.copy(
                 sessionState = SkydivingSessionState.ACTIVE,
@@ -242,7 +311,7 @@ class SkydivingSessionManager(
                 currentScreen = obs.summary,
                 observationStatus = obs.status,
                 observationMessage = obs.message,
-                blockerMessage = null
+                blockerMessage = a11yBlocker
             )
         }
         startScreenChangeWatcher()
@@ -258,6 +327,8 @@ class SkydivingSessionManager(
         voiceController.stopListening()
         voiceController.interruptSpeech()
         consecutiveQuietCycles = 0
+        lastActionPlan = null
+        lastSpokenMessage = ""
         updateState {
             it.copy(
                 sessionState = SkydivingSessionState.STOPPED,
@@ -388,6 +459,10 @@ class SkydivingSessionManager(
                 updateState { it.copy(partialTranscript = event.text) }
             }
             is SkydivingSpeechEvent.FinalResult -> {
+                val cur = _uiState.value.sessionState
+                if (cur == SkydivingSessionState.STOPPED || cur == SkydivingSessionState.PAUSED) {
+                    return
+                }
                 consecutiveQuietCycles = 0
                 updateState { it.copy(partialTranscript = "", lastCommand = event.text) }
                 scope.launch {
@@ -403,6 +478,10 @@ class SkydivingSessionManager(
                 }
             }
             is SkydivingSpeechEvent.Error -> {
+                val cur = _uiState.value.sessionState
+                if (cur == SkydivingSessionState.STOPPED || cur == SkydivingSessionState.PAUSED) {
+                    return
+                }
                 if (event.isNoMatchOrTimeout) {
                     consecutiveQuietCycles++
                     val canAutoRetry = _uiState.value.continuousListening &&
@@ -451,9 +530,52 @@ class SkydivingSessionManager(
 
     /**
      * Explicit user approval for a paused consequential action (send, call, purchase, delete, submit).
+     * Verifies freshness and foreground screen identity before executing to avoid clicking on a changed screen.
      */
-    suspend fun approvePendingAuthorization(): SkydivingCommandOutcome? {
-        val pending = _uiState.value.pendingAuthorization ?: return null
+    suspend fun approvePendingAuthorization(): SkydivingCommandOutcome? = executionMutex.withLock {
+        val pending = _uiState.value.pendingAuthorization ?: return@withLock null
+        return@withLock executePendingAuthorizationLocked(pending, pending.commandText)
+    }
+
+    private suspend fun executePendingAuthorizationLocked(
+        pending: SkydivingPendingAuthorization,
+        utterance: String
+    ): SkydivingCommandOutcome {
+        val ageMs = clockFn() - pending.createdAtMs
+        if (ageMs > PENDING_AUTH_MAX_AGE_MS) {
+            updateState { it.copy(pendingAuthorization = null) }
+            val expired = SkydivingCommandOutcome(
+                responseText = "Approval expired for \"${pending.actionLabel}\". Nothing was executed.",
+                statusLine = "Approval expired",
+                verificationStatus = SkydivingVerificationStatus.CANCELLED
+            )
+            finalizeTurn(utterance, expired, resumeListening = true)
+            return expired
+        }
+
+        if (!pending.originPackage.isNullOrBlank()) {
+            val currentObs = observer.observe(previous = _uiState.value.currentScreen)
+            val currentSummary = currentObs.summary
+            val packageMismatch = currentSummary != null &&
+                !currentSummary.packageName.equals(pending.originPackage, ignoreCase = true)
+            val activityMismatch = currentSummary != null &&
+                !pending.originActivity.isNullOrBlank() &&
+                !currentSummary.activityName.isNullOrBlank() &&
+                !currentSummary.activityName.equals(pending.originActivity, ignoreCase = true)
+            if (currentSummary == null || packageMismatch || activityMismatch) {
+                updateState { it.copy(pendingAuthorization = null) }
+                val changed = SkydivingCommandOutcome(
+                    responseText = "Screen changed since approval was requested for \"${pending.actionLabel}\". Nothing was executed.",
+                    statusLine = "Approval cancelled — screen changed",
+                    verificationStatus = SkydivingVerificationStatus.BLOCKED,
+                    afterScreen = currentSummary,
+                    observationStatus = currentObs.status
+                )
+                finalizeTurn(utterance, changed, resumeListening = true)
+                return changed
+            }
+        }
+
         updateState {
             it.copy(
                 pendingAuthorization = null,
@@ -462,7 +584,8 @@ class SkydivingSessionManager(
             )
         }
         val outcome = executePlan(pending.plan, authorized = true)
-        finalizeTurn(pending.commandText, outcome, resumeListening = true)
+        lastActionPlan = pending.plan
+        finalizeTurn(utterance, outcome, resumeListening = true)
         return outcome
     }
 
@@ -496,10 +619,7 @@ class SkydivingSessionManager(
         if (pending != null) {
             val lower = utterance.lowercase()
             if (lower in setOf("approve", "yes", "confirm", "do it", "go ahead", "yes do it")) {
-                updateState { it.copy(pendingAuthorization = null, sessionState = SkydivingSessionState.EXECUTING, statusLine = "Executing approved action…") }
-                val outcome = executePlan(pending.plan, authorized = true)
-                finalizeTurn(utterance, outcome, resumeListening = true)
-                return@withLock outcome
+                return@withLock executePendingAuthorizationLocked(pending, utterance)
             }
             if (lower in setOf("no", "cancel", "deny", "don't", "stop", "abort")) {
                 val cancelled = SkydivingCommandOutcome(
@@ -511,6 +631,8 @@ class SkydivingSessionManager(
                 finalizeTurn(utterance, cancelled, resumeListening = true)
                 return@withLock cancelled
             }
+            // User issued a different command — clear stale pending authorization.
+            updateState { it.copy(pendingAuthorization = null) }
         }
 
         updateState {
@@ -584,6 +706,9 @@ class SkydivingSessionManager(
                     ?: plan.actionLabel,
                 reason = plan.authorizationReason ?: "This action requires your explicit approval.",
                 plan = plan,
+                originPackage = screenSummary?.packageName,
+                originActivity = screenSummary?.activityName,
+                originWindowTitle = screenSummary?.windowTitle,
                 createdAtMs = clockFn()
             )
             val promptText = "${auth.reason} Approve \"${auth.actionLabel}\"?"
@@ -1069,6 +1194,9 @@ class SkydivingSessionManager(
                                 reason = resolvedSafety.authorizationReason
                                     ?: "This action requires your explicit approval.",
                                 plan = resolvedSafety.copy(resolvedNodeId = target.nodeId),
+                                originPackage = beforeSummary.packageName,
+                                originActivity = beforeSummary.activityName,
+                                originWindowTitle = beforeSummary.windowTitle,
                                 createdAtMs = clockFn()
                             )
                             updateState { it.copy(pendingAuthorization = auth) }
@@ -1410,6 +1538,7 @@ class SkydivingSessionManager(
     companion object {
         const val MAX_TURN_HISTORY = 12
         const val MAX_QUIET_CYCLES = 2
+        const val PENDING_AUTH_MAX_AGE_MS = 60_000L
         private const val SETTLE_ACTION_MS = 280L
         private const val SETTLE_APP_LAUNCH_MS = 750L
 
@@ -1450,6 +1579,7 @@ class SkydivingSessionManager(
                 notificationsGranted = notificationsGranted,
                 speechRecognizerAvailable = voiceController.isRecognitionAvailable(),
                 ttsReady = voiceController.isTtsReady.value,
+                ttsError = voiceController.ttsError.value,
                 aiProviderConfigured = aiConfigured,
                 aiProviderLabel = aiProviderLabel
             )

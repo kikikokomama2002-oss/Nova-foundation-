@@ -19,6 +19,16 @@ class SkydivingViewModel(
         }
     }
 
+    fun refreshObservation() {
+        viewModelScope.launch {
+            sessionManager.refreshScreenObservation()
+        }
+    }
+
+    fun reportMicPermissionDenied(permanentlyDenied: Boolean = false) {
+        sessionManager.reportMicPermissionDenied(permanentlyDenied)
+    }
+
     fun startSession() {
         viewModelScope.launch {
             sessionManager.startSession(launchOverlayIfPermitted = true)

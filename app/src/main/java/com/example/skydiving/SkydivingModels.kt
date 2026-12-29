@@ -71,6 +71,7 @@ data class SkydivingCapabilityStatus(
     val notificationsGranted: Boolean = true,
     val speechRecognizerAvailable: Boolean = false,
     val ttsReady: Boolean = false,
+    val ttsError: String? = null,
     val aiProviderConfigured: Boolean = false,
     val aiProviderLabel: String = "Local Command Mode"
 ) {
@@ -455,6 +456,9 @@ data class SkydivingPendingAuthorization(
     val targetSummary: String,
     val reason: String,
     val plan: SkydivingActionPlan,
+    val originPackage: String? = null,
+    val originActivity: String? = null,
+    val originWindowTitle: String? = null,
     val createdAtMs: Long = System.currentTimeMillis()
 )
 

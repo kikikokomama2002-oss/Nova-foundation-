@@ -351,7 +351,8 @@ fun NovaNavShell(
                             val vm: VoiceViewModel = viewModel(factory = factory)
                             VoiceScreen(
                                 viewModel = vm,
-                                onBack = { navController.popBackStack() }
+                                onBack = { navController.popBackStack() },
+                                onOpenSkydiving = { navigateTo(NovaDestination.SKYDIVING) }
                             )
                         }
 

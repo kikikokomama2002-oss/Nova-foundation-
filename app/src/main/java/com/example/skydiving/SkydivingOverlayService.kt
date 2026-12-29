@@ -1,5 +1,6 @@
 package com.example.skydiving
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.os.Build
@@ -18,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -104,9 +107,9 @@ class SkydivingOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwn
                 return START_STICKY
             }
             else -> {
-                val startedForeground = startForegroundSafely()
-                if (!startedForeground) {
-                    manager?.setOverlayShowing(false)
+                val fgError = startForegroundSafely()
+                if (fgError != null) {
+                    manager?.reportOverlayUnavailable(fgError)
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -115,32 +118,64 @@ class SkydivingOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwn
                 if (canDrawOverlay(this)) {
                     attachOverlayIfNeeded()
                 } else {
-                    manager?.setOverlayShowing(false)
+                    manager?.reportOverlayUnavailable(
+                        "Display-over-other-apps permission is required to show the floating SKYDIVING mark over other apps."
+                    )
                 }
             }
         }
         return START_STICKY
     }
 
-    private fun startForegroundSafely(): Boolean {
-        val notification = buildNotification(paused = sessionManager?.uiState?.value?.sessionState == SkydivingSessionState.PAUSED)
-        return runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+    private fun startForegroundSafely(): String? {
+        val notification = buildNotification(
+            paused = sessionManager?.uiState?.value?.sessionState == SkydivingSessionState.PAUSED
+        )
+        val hasMicPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (!hasMicPermission) {
+                return "Microphone permission is required before starting the SKYDIVING foreground overlay."
+            }
+            runCatching {
                 startForeground(
                     NOTIFICATION_ID,
                     notification,
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
+                null
+            }.getOrElse { err ->
+                "Unable to start SKYDIVING foreground service: ${err.message ?: err.javaClass.simpleName}"
             }
-            true
-        }.getOrElse {
-            // Fallback without microphone FGS type if Android rejects it during edge-case transitions.
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                if (hasMicPermission) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+                null
+            }.getOrElse {
+                runCatching {
+                    startForeground(NOTIFICATION_ID, notification)
+                    null
+                }.getOrElse { err ->
+                    "Unable to start SKYDIVING foreground service: ${err.message ?: err.javaClass.simpleName}"
+                }
+            }
+        } else {
             runCatching {
                 startForeground(NOTIFICATION_ID, notification)
-                true
-            }.getOrDefault(false)
+                null
+            }.getOrElse { err ->
+                "Unable to start SKYDIVING foreground service: ${err.message ?: err.javaClass.simpleName}"
+            }
         }
     }
 
@@ -226,7 +261,9 @@ class SkydivingOverlayService : Service(), LifecycleOwner, SavedStateRegistryOwn
             overlayLayoutParams = params
             manager.setOverlayShowing(true)
         } else {
-            manager.setOverlayShowing(false)
+            manager.reportOverlayUnavailable(
+                "Unable to attach the floating SKYDIVING window. Check Display-over-other-apps permission."
+            )
         }
     }
 

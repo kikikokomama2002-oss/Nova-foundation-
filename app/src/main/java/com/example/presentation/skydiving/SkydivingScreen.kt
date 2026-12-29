@@ -18,10 +18,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.core.app.ActivityCompat
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -42,6 +47,7 @@ import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -87,6 +93,7 @@ import com.example.presentation.components.StatusTone
 import com.example.presentation.components.novaAmbientBackdrop
 import com.example.skydiving.SkydivingFloatingIndicator
 import com.example.skydiving.SkydivingMarkVisualState
+import com.example.skydiving.SkydivingObservationStatus
 import com.example.skydiving.SkydivingOverlayState
 import com.example.skydiving.SkydivingSessionState
 import com.example.skydiving.SkydivingTurnRecord
@@ -112,6 +119,11 @@ fun SkydivingScreen(
         viewModel.refreshCapabilities()
         if (granted) {
             viewModel.startSession()
+        } else {
+            val activity = context.findActivity()
+            val permanentlyDenied = activity != null &&
+                !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.RECORD_AUDIO)
+            viewModel.reportMicPermissionDenied(permanentlyDenied = permanentlyDenied)
         }
     }
 
@@ -319,13 +331,80 @@ fun SkydivingScreen(
                 }
             }
 
-            // Blocker banner when something genuine is unavailable
+            // Blocker banner with direct recovery actions when something genuine is unavailable
             if (!state.blockerMessage.isNullOrBlank()) {
                 item {
-                    PhaseNoticeBanner(
-                        text = state.blockerMessage.orEmpty(),
-                        tone = StatusTone.WARNING
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PhaseNoticeBanner(
+                            text = state.blockerMessage.orEmpty(),
+                            tone = StatusTone.WARNING
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (!state.capabilities.recordAudioGranted) {
+                                OutlinedButton(
+                                    onClick = { micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("skydiving_blocker_grant_mic_button")
+                                ) {
+                                    Text("Grant Mic", style = MaterialTheme.typography.labelSmall)
+                                }
+                            } else if (!state.capabilities.canObserveAndInteract && state.capabilities.accessibilityDeclared) {
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("skydiving_blocker_open_a11y_button")
+                                ) {
+                                    Text("Accessibility", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            if (!state.capabilities.recordAudioGranted ||
+                                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                    state.capabilities.accessibilityDeclared &&
+                                    !state.capabilities.canObserveAndInteract)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(
+                                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                    Uri.parse("package:${context.packageName}")
+                                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("skydiving_blocker_app_info_button")
+                                ) {
+                                    Text("App Info", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.refreshCapabilities()
+                                    viewModel.refreshObservation()
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("skydiving_blocker_refresh_button")
+                            ) {
+                                Text("Refresh", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -410,7 +489,13 @@ fun SkydivingScreen(
                                     } else {
                                         Icons.Filled.Pause
                                     },
-                                    contentDescription = null,
+                                    contentDescription = stringResource(
+                                        if (state.sessionState == SkydivingSessionState.PAUSED) {
+                                            R.string.skydiving_cd_resume
+                                        } else {
+                                            R.string.skydiving_cd_pause
+                                        }
+                                    ),
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
@@ -523,6 +608,104 @@ fun SkydivingScreen(
                 }
             }
 
+            // Live Screen Observation Card
+            item {
+                val screen = state.currentScreen
+                val obsTone = when (state.observationStatus) {
+                    SkydivingObservationStatus.OBSERVED -> StatusTone.SUCCESS
+                    SkydivingObservationStatus.PARTIAL,
+                    SkydivingObservationStatus.TRANSITIONING -> StatusTone.ACCENT
+                    SkydivingObservationStatus.STALE -> StatusTone.WARNING
+                    SkydivingObservationStatus.ACCESSIBILITY_UNAVAILABLE,
+                    SkydivingObservationStatus.FAILED -> StatusTone.ERROR
+                }
+                NovaSurfaceCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("skydiving_observation_card")
+                ) {
+                    SectionHeader(
+                        title = "Live Screen Observation",
+                        trailing = {
+                            StatusPill(
+                                label = state.observationStatus.label,
+                                tone = obsTone,
+                                showDot = state.observationStatus == SkydivingObservationStatus.OBSERVED
+                            )
+                        }
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Visibility,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            val title = if (screen != null) {
+                                listOfNotNull(
+                                    screen.windowTitle?.takeIf { it.isNotBlank() },
+                                    screen.packageName.ifBlank { null }
+                                ).joinToString(" • ").ifBlank { "Active window" }
+                            } else {
+                                "No active screen snapshot"
+                            }
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            val detail = if (screen != null) {
+                                val pct = (screen.completeness * 100).toInt().coerceIn(0, 100)
+                                val flags = buildList {
+                                    if (screen.isStale) add("stale")
+                                    if (screen.isPermissionPrompt) add("permission prompt")
+                                    if (screen.isDialogOverlay) add("dialog")
+                                    if (screen.isLoading) add("loading")
+                                    if (screen.isEmpty) add("empty")
+                                    if (screen.isError) add("error cue")
+                                    if (screen.isSensitive) add("sensitive redacted")
+                                    if (screen.isTruncated) add("truncated")
+                                }
+                                val base = "${screen.elements.size} elements of ${screen.totalVisibleNodes} nodes • ${pct}% coverage"
+                                if (flags.isEmpty()) base else "$base (${flags.joinToString(", ")})"
+                            } else {
+                                state.observationMessage
+                            }
+                            Text(
+                                text = detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.testTag("skydiving_observation_detail")
+                            )
+                            if (screen != null && state.observationMessage.isNotBlank() && state.observationStatus != SkydivingObservationStatus.OBSERVED) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = state.observationMessage,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { viewModel.refreshObservation() },
+                            modifier = Modifier.testTag("skydiving_refresh_observation_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = stringResource(R.string.skydiving_cd_refresh_observation),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+
             // Capabilities & Permissions Card
             item {
                 val caps = state.capabilities
@@ -593,7 +776,14 @@ fun SkydivingScreen(
                     CapabilityRow(
                         icon = Icons.Outlined.AccessibilityNew,
                         title = "Screen Control",
-                        detail = a11yDetail,
+                        detail = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            caps.accessibilityDeclared &&
+                            !caps.canObserveAndInteract
+                        ) {
+                            "$a11yDetail On Android 13+, if the toggle is restricted, open App Info → ⋮ → Allow restricted settings."
+                        } else {
+                            a11yDetail
+                        },
                         statusLabel = a11yLabel,
                         tone = a11yTone,
                         actionLabel = if (!caps.canObserveAndInteract) "Open" else null,
@@ -616,10 +806,23 @@ fun SkydivingScreen(
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
+                    val ttsStatusText = when {
+                        caps.ttsReady -> "Ready"
+                        !caps.ttsError.isNullOrBlank() -> "Unavailable"
+                        else -> "Initializing"
+                    }
                     CapabilityRow(
                         icon = Icons.Outlined.RecordVoiceOver,
                         title = "Speech & TTS",
-                        detail = "STT: ${if (caps.speechRecognizerAvailable) "Available" else "Unavailable"} • TTS: ${if (caps.ttsReady) "Ready" else "Initializing"}",
+                        detail = buildString {
+                            append("STT: ")
+                            append(if (caps.speechRecognizerAvailable) "Available" else "Unavailable")
+                            append(" • TTS: ")
+                            append(ttsStatusText)
+                            if (!caps.ttsError.isNullOrBlank()) {
+                                append(" (${caps.ttsError})")
+                            }
+                        },
                         statusLabel = if (caps.speechRecognizerAvailable) "Ready" else "Missing",
                         tone = if (caps.speechRecognizerAvailable) StatusTone.SUCCESS else StatusTone.ERROR
                     )
@@ -692,7 +895,8 @@ private fun CapabilityRow(
         if (actionLabel != null && onAction != null) {
             OutlinedButton(
                 onClick = onAction,
-                shape = RoundedCornerShape(10.dp)
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.heightIn(min = 48.dp)
             ) {
                 Text(actionLabel, style = MaterialTheme.typography.labelSmall)
             }
@@ -732,4 +936,10 @@ private fun TurnHistoryCard(turn: SkydivingTurnRecord) {
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

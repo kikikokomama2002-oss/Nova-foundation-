@@ -64,5 +64,7 @@
     <string name="skydiving_cd_expand_response">Show response panel</string>
     <string name="skydiving_cd_authorize">Approve action</string>
     <string name="skydiving_cd_deny">Cancel action</string>
+    <string name="skydiving_cd_refresh_observation">Refresh live screen observation</string>
+    <string name="skydiving_cd_open_app_info">Open app info settings</string>
     <string name="cd_open_skydiving">Open SKYDIVING voice screen control</string>
 </resources>

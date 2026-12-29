@@ -37,6 +37,8 @@ interface SkydivingVoiceController {
     val isListening: StateFlow<Boolean>
     val isSpeaking: StateFlow<Boolean>
     val isTtsReady: StateFlow<Boolean>
+    val ttsError: StateFlow<String?>
+        get() = MutableStateFlow(null)
 
     fun isRecognitionAvailable(): Boolean
     fun startListening(languageCode: String, onEvent: (SkydivingSpeechEvent) -> Unit)
@@ -72,6 +74,9 @@ class AndroidSkydivingVoiceController(
     private val _isTtsReady = MutableStateFlow(false)
     override val isTtsReady: StateFlow<Boolean> = _isTtsReady.asStateFlow()
 
+    private val _ttsError = MutableStateFlow<String?>(null)
+    override val ttsError: StateFlow<String?> = _ttsError.asStateFlow()
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var textToSpeech: TextToSpeech? = null
     private var activeCallback: ((SkydivingSpeechEvent) -> Unit)? = null
@@ -89,6 +94,7 @@ class AndroidSkydivingVoiceController(
                 if (released) return@TextToSpeech
                 val ready = status == TextToSpeech.SUCCESS
                 _isTtsReady.value = ready
+                _ttsError.value = if (ready) null else "Text-to-Speech unavailable (status $status)."
                 if (ready) {
                     textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                         override fun onStart(utteranceId: String?) {
@@ -120,6 +126,9 @@ class AndroidSkydivingVoiceController(
                     })
                 }
             }
+        }.onFailure { err ->
+            _isTtsReady.value = false
+            _ttsError.value = "Text-to-Speech failed to initialize: ${err.message ?: err.javaClass.simpleName}"
         }
     }
 
@@ -257,6 +266,9 @@ class AndroidSkydivingVoiceController(
             }.getOrElse { err ->
                 _isListening.value = false
                 activeCallback = null
+                runCatching { recognizer.cancel() }
+                runCatching { recognizer.destroy() }
+                speechRecognizer = null
                 onEvent(
                     SkydivingSpeechEvent.Error(
                         code = SpeechRecognizer.ERROR_CLIENT,
@@ -300,13 +312,13 @@ class AndroidSkydivingVoiceController(
     ) {
         val clean = text.trim()
         if (clean.isEmpty()) {
-            onComplete()
+            mainHandler.post(onComplete)
             return
         }
         runOnMain {
             val tts = textToSpeech
             if (released || !_isTtsReady.value || tts == null) {
-                onComplete()
+                mainHandler.post(onComplete)
                 return@runOnMain
             }
             interruptSpeechInternal()
@@ -324,7 +336,7 @@ class AndroidSkydivingVoiceController(
                 activeUtteranceId = null
                 pendingSpeechDone = null
                 _isSpeaking.value = false
-                onComplete()
+                mainHandler.post(onComplete)
             }
         }
     }
